@@ -1,4 +1,5 @@
 import bridgePython from "../../../colab/facebook_notebooklm_bridge.py?raw";
+import downloadWorkerPython from "../../../colab/media_download_worker.py?raw";
 import { buildColabBootstrapSource } from "@/lib/colabBootstrap";
 import { findColabRunTarget, replaceColabEditorText, waitForColabEditorMarker } from "./colabAdapter";
 
@@ -45,7 +46,7 @@ if (active) {
     tryRunNotebook();
   }, 800);
   window.setTimeout(() => {
-    if (!finished) relaySyntheticFailure("COLAB_START_TIMEOUT", "Colab 启动超时，请确认运行时可用并允许执行该笔记本。");
+    if (!finished && runtimeState !== "ready") relaySyntheticFailure("COLAB_START_TIMEOUT", "Colab 启动超时，请确认运行时可用并允许执行该笔记本。");
   }, 3 * 60 * 1000);
 }
 
@@ -59,7 +60,10 @@ function relayOutputFrameMessage(message: MessageEvent): void {
   if (!/^[A-Za-z0-9_-]{8,100}$/u.test(eventId) || relayedOutputEvents.has(eventId)) return;
   relayedOutputEvents.add(eventId);
   if (event.type === "control") lastControlEvent = event;
-  if (event.type === "control") runtimeState = "ready";
+  if (event.type === "control") {
+    runtimeState = "ready";
+    updateBadge("控制通道已就绪，可返回 NotebookLM");
+  }
   void sendBackground("relayColabEvent", { targetTabId: null, sessionId, event }).catch(() => undefined);
 }
 
@@ -96,7 +100,8 @@ async function writeBootstrapAndRun(editor: HTMLTextAreaElement, runButton: HTML
 }
 
 async function buildBootstrapCode(): Promise<{ code: string; marker: string }> {
-  const bytes = new TextEncoder().encode(bridgePython);
+  const bundled = `NLM_DOWNLOAD_WORKER = ${JSON.stringify(downloadWorkerPython)}\n${bridgePython}`;
+  const bytes = new TextEncoder().encode(bundled);
   let payloadBytes = bytes;
   let compressed = false;
   if (typeof CompressionStream === "function") {

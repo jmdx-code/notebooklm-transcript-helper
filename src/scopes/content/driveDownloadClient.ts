@@ -57,7 +57,10 @@ export class DriveDownloadClient {
     }
   }
   dispose() {
-    for (const id of this.pending.keys()) this.fail(id, "页面已切换，下载已取消。");
+    this.pause();
     window.removeEventListener("message", this.message); this.frame?.remove();
+  }
+  pause() {
+    for (const id of this.pending.keys()) this.fail(id, "下载已暂停，尚未创建来源。");
   }
 }

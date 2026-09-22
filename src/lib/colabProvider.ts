@@ -28,6 +28,9 @@ export type ColabBridgeEvent =
       file_name?: string;
       mime_type?: string;
       size?: number;
+      downloaded_bytes?: number;
+      total_bytes?: number;
+      speed?: number;
       source_id?: string;
       error?: string;
     }
@@ -376,9 +379,9 @@ export function decodeColabControlValue(value: unknown): unknown {
 
 export function parseColabControlEvents(value: unknown): ColabBridgeEvent[] {
   const decoded = decodeColabControlValue(value);
-  if (!Array.isArray(decoded)) return [];
+  const values = Array.isArray(decoded) ? decoded : [decoded];
   const events: ColabBridgeEvent[] = [];
-  for (const item of decoded) {
+  for (const item of values) {
     const event = parseBridgeEvent(item);
     if (event) events.push(event);
   }

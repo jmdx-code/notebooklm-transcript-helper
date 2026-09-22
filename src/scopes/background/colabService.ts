@@ -11,7 +11,7 @@ const allowedApis = new Set<ColabApiName>([
 ]);
 const CONTROL_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_CHARS = 512_000;
-const CONTROL_CONNECT_ATTEMPTS = 6;
+const CONTROL_CONNECT_ATTEMPTS = 2;
 const CONTROL_CONNECT_TIMEOUT_MS = 15_000;
 const RETRYABLE_CONTROL_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
 
@@ -52,7 +52,7 @@ export async function callColabControl(request: ColabApiRequest, options: ColabC
       method: "GET",
       headers: controlHeaders(baseUrl, { Accept: "text/event-stream" })
     },
-    options.resultAttempts ?? 3,
+    options.resultAttempts ?? 2,
     options.resultTimeoutMs ?? CONTROL_TIMEOUT_MS
   );
   if (!resultResponse.ok) throw new Error(`Colab 控制结果读取失败（HTTP ${resultResponse.status}）。`);

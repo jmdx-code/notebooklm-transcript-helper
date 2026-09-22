@@ -1,0 +1,86 @@
+"""Offline tests: load pure bridge functions without starting Colab or installing packages."""
+import ast
+import json
+import mimetypes
+from pathlib import Path
+import re
+import tempfile
+import types
+import unittest
+import io
+import queue
+import threading
+from unittest.mock import Mock, patch
+from urllib.parse import urlparse
+
+source = Path(__file__).resolve().parents[1] / "colab/facebook_notebooklm_bridge.py"
+tree = ast.parse(source.read_text(encoding="utf-8"))
+names = {"_is_facebook_url", "_social_url", "_find_media_file", "_probe_media", "_run_download_worker"}
+scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes)
+exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), str(source), "exec"), scope)
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.signal_patch = patch('signal.SIGKILL', 9, create=True)
+        self.signal_patch.start()
+        self.addCleanup(self.signal_patch.stop)
+    def worker_scope(self, output, cancelled=False, clock=None):
+        process = Mock(pid=12345, stdin=Mock(), stdout=io.StringIO(output))
+        process.wait.return_value = 0
+        events = []
+        scope.update(subprocess=types.SimpleNamespace(Popen=Mock(return_value=process), PIPE=-1, DEVNULL=-3),
+            sys=types.SimpleNamespace(executable="python"), DOWNLOAD_WORKER="worker", queue=queue,
+            threading=threading, time=types.SimpleNamespace(monotonic=clock or (lambda: 0)),
+            MAX_MEDIA_BYTES=200*1024*1024, DOWNLOAD_TIMEOUT=1200, DOWNLOAD_IDLE_TIMEOUT=90,
+            _cancelled=types.SimpleNamespace(is_set=lambda:cancelled),
+            _emit=lambda *a, **kw:events.append(kw), os=types.SimpleNamespace(killpg=Mock()))
+        return process, events
+    def test_worker_progress_and_result(self):
+        process, events = self.worker_scope('NLM_PROGRESS:{"bytes":1024,"total":2048,"speed":512,"file":"a"}\nNLM_RESULT:{"id":"123"}\n')
+        self.assertEqual(scope['_run_download_worker']({'taskId':'task'}, {}, 'url'), {'id':'123'})
+        self.assertEqual(events[0]['downloaded_bytes'], 1024)
+        scope['os'].killpg.assert_called_once()
+    def test_worker_cancel_kills_process(self):
+        self.worker_scope('', cancelled=True)
+        with self.assertRaisesRegex(RuntimeError, '下载已暂停'):
+            scope['_run_download_worker']({'taskId':'task'}, {}, 'url')
+        scope['os'].killpg.assert_called_once()
+    def test_worker_idle_timeout(self):
+        clock=iter([0, 1, 92])
+        self.worker_scope('NLM_PROGRESS:{"bytes":1,"total":2,"speed":1,"file":"a"}\n', clock=lambda:next(clock))
+        with self.assertRaisesRegex(RuntimeError, '90 秒'):
+            scope['_run_download_worker']({'taskId':'task'}, {}, 'url')
+        scope['os'].killpg.assert_called_once()
+    def test_worker_total_timeout(self):
+        clock=iter([0, 1201])
+        self.worker_scope('', clock=lambda:next(clock))
+        with self.assertRaisesRegex(RuntimeError, '20 分钟'):
+            scope['_run_download_worker']({'taskId':'task'}, {}, 'url')
+    def test_worker_script_compiles(self):
+        worker = source.with_name('media_download_worker.py').read_text(encoding='utf-8')
+        compile(worker, 'download-worker', 'exec')
+    def test_parsing_does_not_trigger_download_idle_timeout(self):
+        clock=iter([0, 91, 92])
+        self.worker_scope('NLM_RESULT:{"id":"test"}\n', clock=lambda:next(clock))
+        self.assertEqual(scope['_run_download_worker']({'taskId':'task'}, {}, 'url'), {'id':'test'})
+    def test_urls(self):
+        for url, platform in [("https://instagram.com/reel/abc/?igsh=x", "instagram"), ("https://vt.tiktok.com/abc/", "tiktok"), ("https://www.tiktok.com/@user/video/123", "tiktok"), ("https://fb.com/reel/123", "facebook")]:
+            self.assertEqual(scope["_social_url"](url)[0], platform)
+        for url in ["https://instagram.com.evil.test/p/a", "http://instagram.com/p/a", "https://user@instagram.com/p/a", "https://vt.tiktok.com/a/b", "https://tiktok.com/@user", "https://instagram.com:8080/p/a"]:
+            self.assertIsNone(scope["_social_url"](url))
+    def test_unique_final_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            for name in ["clip.f123.mp4", "clip.mp4.part", "meta.json"]: (folder/name).touch()
+            self.assertIsNone(scope["_find_media_file"](folder))
+            (folder/"clip.mp4").touch()
+            self.assertEqual(scope["_find_media_file"](folder).name, "clip.mp4")
+            (folder/"other.mp4").touch()
+            with self.assertRaises(RuntimeError): scope["_find_media_file"](folder)
+    def test_audio_required(self):
+        scope["subprocess"] = types.SimpleNamespace(run=lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=json.dumps({"streams":[{"codec_type":"video"}]})))
+        with self.assertRaisesRegex(RuntimeError, "没有音轨"): scope["_probe_media"](Path("clip.mp4"))
+        scope["subprocess"] = types.SimpleNamespace(run=lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=json.dumps({"streams":[{"codec_type":"audio"},{"codec_type":"video"}]})))
+        self.assertEqual(scope["_probe_media"](Path("clip.mp4")), "video/mp4")
+
+if __name__ == "__main__": unittest.main()

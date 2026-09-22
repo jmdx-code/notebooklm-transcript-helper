@@ -31,6 +31,7 @@ jobs:
         run: npm run check
 
       - name: Validate built extension manifest
+        # Bridge tests do not install or launch Colab dependencies.
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -43,6 +44,9 @@ jobs:
           }
           console.log(`built manifest valid: ${manifest.version}`);
           NODE
+
+      - name: Test social media bridge
+        run: python3 tests/social_bridge_test.py
 
       - name: Package extension
         run: |

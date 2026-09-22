@@ -35,7 +35,7 @@ export class WorkspaceApp {
       <main><div data-role="alert" role="alert" hidden></div><label class="nr-database">登记表格<input data-role="database" placeholder="含 gid 的 Google 表格链接"></label>
       <div class="nr-grid-slot" data-role="grid"></div>
       <div class="nr-toolbar"><span data-role="count">0 条</span><button data-action="clear">清空表格</button><button data-action="remove-success">删除成功</button><button data-action="retry">重试选中</button><label>导入每批 <input data-role="batch" type="number" min="1" max="20" value="10"></label><button class="nr-primary" data-action="start">开始 / 继续</button><button data-action="pause" hidden>暂停</button></div>
-      <small class="nr-help">支持混贴 Drive / Facebook 链接 · 拖动表头边界调整列宽 · 双击查看全文 · ID 在开始处理后锁定</small>
+      <small class="nr-help">支持混贴 Drive / Facebook / IG / TikTok 链接 · 拖动表头边界调整列宽 · 双击查看全文 · ID 在开始处理后锁定</small>
       <div class="nr-options"><label><input type="checkbox" data-role="auto-delete">自动移除来源</label><label><input type="checkbox" data-role="auto-register">自动登记表格</label><span data-role="summary"></span></div>
       <div class="nr-actions"><button data-action="copy">复制结果</button><button data-action="register">登记表格</button></div>
       <div class="nr-toolbar"><button data-action="extract">提取现有来源</button><button data-action="delete-sources">删除已添加的来源</button><span data-role="status">正在加载记录…</span></div>

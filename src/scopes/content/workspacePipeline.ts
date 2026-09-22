@@ -1,5 +1,6 @@
 import { newRow, rowComplete, rowIssue, registrationKey, requirementsFor, retryRequirements, needsMedia, shouldContinue, taskComplete, sheetTarget, isUnstartedColabFailure, type RecordRow } from "@/lib/recordWorkspace";
 import { stripSourceSuffix } from "@/lib/aiTranslation";
+import { isSocialPlatform } from "@/lib/socialMedia";
 import { chunkSheetRegistrationRecords, confirmedSheetOutcomes, isSheetRequestTooLarge, validDatabaseUrl, validDeploymentUrl } from "@/lib/sheetRegistration";
 import { mapConcurrent, formatBytes } from "@/lib/driveImport";
 import { WorkspaceClient } from "./workspaceClient";
@@ -20,7 +21,7 @@ export class WorkspacePipeline {
   private translate = translateBatch;
   constructor(readonly store: WorkspaceClient, readonly panel: HTMLElement,
     readonly report: (message: string, error?: boolean) => void, readonly render: () => void) {}
-  pause() { this.paused = true; this.report("已请求暂停，当前请求完成并保存后停止。"); }
+  pause() { this.paused = true; this.drive?.pause(); this.report("正在暂停下载；已开始的来源操作确认并保存后停止。"); }
   private guard() {
     if (location.pathname.replace(/\/$/, "") !== `/notebook/${this.store.notebookId}`) throw new Error("已切换笔记本，任务已暂停；请回到原笔记本继续。");
   }
@@ -93,12 +94,12 @@ export class WorkspacePipeline {
           batch.push(id); if (needsUpload) slots--;
         }
         if (!batch.length) throw new Error("NotebookLM 来源名额不足；请处理失败来源或删除来源后继续。");
-        this.report(`正在处理 ${batch.length} 条 ${first.provider === "drive" ? "Drive" : "Facebook"} 记录`);
+        this.report(`正在处理 ${batch.length} 条 ${first.provider} 记录`);
         const existing = batch.filter((id) => this.store.row(id).sourceId && !this.store.row(id).sourceDeleted);
         for (const id of existing) { if (this.paused) break; await this.extractRow(id); }
         const fresh = batch.filter((id) => !existing.includes(id));
         if (fresh.some((id) => this.store.row(id).provider === "existing")) throw new Error("选中来源已不存在且没有下载链接，请重新添加链接；已有正文仍保留。");
-        if (!this.paused && first.provider === "facebook" && fresh.length) await this.facebook(fresh);
+        if (!this.paused && isSocialPlatform(first.provider) && fresh.length) await this.facebook(fresh);
         else if (!this.paused) await mapConcurrent(fresh, 3, async (id) => { if (!this.paused) await this.driveRow(id); });
         await this.finish(batch, options);
         offset = ids.indexOf(batch[batch.length - 1]) + 1;
@@ -130,6 +131,7 @@ export class WorkspacePipeline {
     await this.patch(id, { locked: true, phase: "working", error: "", note: "下载中" });
     try {
       const file = await this.drive.download(row.url, (bytes) => this.report(`Drive 下载：${formatBytes(bytes)}`));
+      if (this.paused) { await this.patch(id, { phase:"pending", error:"", note:"已暂停，尚未上传" }); return; }
       this.guard();
       const name = row.displayId ? `${row.displayId.replace(/[\\/:*?"<>|]/g, "_")}.${file.name.split(".").pop() || "mp4"}` : file.name;
       await this.patch(id, { sourceName: name, sourceOriginalName: name, note: "正在上传" }, stripSourceSuffix(file.name));
@@ -138,29 +140,57 @@ export class WorkspacePipeline {
       if(!upload.sourceId)throw new Error("上传未返回来源编号，结果待确认。");
       await this.patch(id, { sourceId: upload.sourceId, sourceDeleted: false, note: "等待转录" });
       await this.patch(id,{creationUnconfirmed:false});
-      await this.extractRow(id);
-    } catch (error) { await this.patch(id, { phase: "failed", error: error.message, note: "" }); }
+      if (!this.paused) await this.extractRow(id);
+    } catch (error) {
+      const current = this.store.row(id);
+      if (this.paused && !current.sourceId && !current.creationUnconfirmed) {
+        await this.patch(id, { phase:"pending", error:"", note:"已暂停，尚未上传" });
+      } else await this.patch(id, { phase: "failed", error: error.message, note: "" });
+    }
   }
   private async facebook(ids: string[]) {
     const tasks = ids.map((id) => { const r = this.store.row(id); return { taskId: id, postId: r.displayId || `video_${id.replace(/-/g, "").slice(0, 12)}`, autoId: !r.displayId, url: r.url }; });
     const rowByTask=new Map<string,string>();
     for(const task of tasks){const rowId=task.taskId;task.taskId=`${this.runId}-${rowId}`;rowByTask.set(task.taskId,rowId);}
     const coordinator = new FacebookImportCoordinator({
-      onBatchSubmitting:async()=>{for(const id of ids)await this.patch(id,{creationUnconfirmed:true});},
+      shouldPause: () => this.paused,
+      onProgress: (text) => {
+        // Transient progress: no storage writes, log entries or full-grid renders.
+        const status = this.panel.querySelector('[data-role="status"]');
+        if (status && !this.paused) status.textContent = text;
+      },
+      onSourceCreating: async (taskId) => {
+        const id = rowByTask.get(taskId);
+        if (!id) throw new Error("未知的下载任务编号。");
+        await this.patch(id, { creationUnconfirmed: true });
+      },
       onBatchAccepted: async () => {
         for (const id of ids) await this.patch(id, { locked: true, phase: "working", error: "", note: "下载中" });
       },
       beforeNotebookRequest: () => this.guard(),
-      onStage: (text) => this.report(text), onLog: (text) => this.report(text),
+      onStage: (text) => this.report(text),
       onSourcePrepared: async (sourceId, id, name) => {
         id=rowByTask.get(id)!;if(!id)throw new Error("未知的 Facebook 任务编号。");
-        this.guard(); await this.patch(id, { sourceId, sourceName: name, sourceOriginalName: name, sourceDeleted: false, note: "等待转录" }, stripSourceSuffix(name));
-      },
-      onRecord: (id, record) => {const rowId=rowByTask.get(id);if(!rowId)throw new Error("未知的 Facebook 结果编号。");return this.extracted(rowId, record);}
+        this.guard(); await this.patch(id, { sourceId, creationUnconfirmed:false, sourceName: name, sourceOriginalName: name, sourceDeleted: false, note: "等待转录" }, stripSourceSuffix(name));
+      }
     });
     try {
-      const records = await coordinator.start(tasks, false);
-      for (let i = 0; i < records.length; i++) await this.extracted(ids[i], records[i]);
+      const results = await coordinator.start(tasks);
+      const ready: string[] = [];
+      for (const result of results) {
+        const id = rowByTask.get(result.taskId);
+        if (!id) throw new Error("未知的媒体导入结果编号。");
+        const row = this.store.row(id);
+        if (this.paused && !result.sourceId && !row.sourceId && !row.creationUnconfirmed) {
+          await this.patch(id, { phase: "pending", error: "", note: "已暂停，尚未上传" });
+        } else if (result.uploaded) {
+          await this.patch(id, { phase:"pending", error:"", note:"等待转录" });
+          ready.push(id);
+        } else {
+          await this.patch(id, { phase:"failed", error:result.error || "来源创建或上传结果待确认，来源保留", note:"" });
+        }
+      }
+      await mapConcurrent(ready, 3, async(id)=>{ if (!this.paused) await this.extractRow(id); });
     } catch (error) {
       if (error instanceof ColabNotStartedError) {
         for (const id of ids) {

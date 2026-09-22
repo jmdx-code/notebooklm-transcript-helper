@@ -71,6 +71,18 @@ function oldDrive() {
 }
 function fb() { return newRow("new", "https://www.facebook.com/reel/123456789012345", "new"); }
 
+test("Drive Facebook Instagram TikTok share the pipeline without misrouting", async () => {
+  const rows = [newRow("drive", "https://drive.google.com/file/d/1234567890abc/view", "drive"), fb(),
+    newRow("ig", "https://www.instagram.com/reel/abc/", "ig"), newRow("tt", "https://vt.tiktok.com/abc/", "tt")];
+  const { p, store, calls } = setup(rows);
+  await p.run(options);
+  assert.ok(calls.includes("drive:drive"));
+  for (const id of ["new", "ig", "tt"]) {
+    assert.ok(calls.includes(`facebook:${id}`)); assert.ok(!calls.includes(`drive:${id}`));
+    assert.equal(store.row(id).translation, "完整中文"); assert.equal(store.row(id).taskDone, true);
+  }
+});
+
 test("legacy removed Drive row does not block a new Facebook import with AI on", async () => {
   const { p, store, calls } = setup([oldDrive(), fb()]);
   await p.run(options);
@@ -185,13 +197,29 @@ test("missing Colab leaves rows unstarted and normal Start works after backend s
     FacebookImportCoordinator.prototype.start = async function(tasks) {
       await (this as any).hooks.onBatchAccepted();
       assert.equal(store.row("new").locked, true);
-      return tasks.map((t) => ({ sourceId: "source-new", sourceName: t.postId, transcript: "原文" }));
+      await (this as any).hooks.onSourcePrepared("source-new", tasks[0].taskId, "new.mp4");
+      return tasks.map((t) => ({ taskId:t.taskId, sourceId: "source-new", uploaded:true }));
     };
+    p.extractRow = async(id) => p.extracted(id, {sourceId:"source-new",sourceName:"new.mp4",transcript:"原文"});
     await p.run(options);
     assert.equal(store.row("new").taskDone, true);
     assert.ok(calls.includes("translate:new"));
   } finally { extensionClient.findReusableColabRuntime = lookup; FacebookImportCoordinator.prototype.start = start; }
 });
+test("old Colab backend leaves Instagram task unstarted and retryable", async () => {
+  const { p, store, reports } = setup([newRow("", "https://instagram.com/reel/abc/", "ig")]);
+  delete p.facebook;
+  const lookup = extensionClient.findReusableColabRuntime;
+  extensionClient.findReusableColabRuntime = async () => ({type:"control", protocol:1, event_id:"test", session_id:"nlm-test", base_url:"https://example.gradio.live", token:"test", capabilities:["shutdown"]}) as any;
+  try {
+    await p.run(options);
+    const row = store.row("ig");
+    assert.equal(row.phase, "pending"); assert.equal(row.locked, false);
+    assert.equal(row.creationUnconfirmed, undefined); assert.equal(row.requirements, undefined);
+    assert.ok(reports.some(message => message.includes("后端版本不支持")));
+  } finally { extensionClient.findReusableColabRuntime = lookup; }
+});
+
 test("Start repairs only legacy missing-backend failures, not actual media failures", async () => {
   const unstarted = { ...fb(), locked: true, phase: "failed" as const, error: "未启动 Colab 临时后端。请启动后端。" };
   const failed = { ...fb(), rowId: "real-failure", phase: "failed" as const, error: "HTTP 429" };
@@ -201,4 +229,74 @@ test("Start repairs only legacy missing-backend failures, not actual media failu
   assert.ok(!calls.includes("facebook:real-failure"));
   assert.equal(store.row("real-failure").error, "HTTP 429");
   assert.equal(store.row("new").taskDone, true);
+});
+
+test("paused downloads resume normally and progress does not write workspace or logs", async () => {
+  const { p, store, reports } = setup([fb()]); delete p.facebook;
+  const start = FacebookImportCoordinator.prototype.start;
+  const status = { textContent: "" }; p.panel = { querySelector: () => status };
+  FacebookImportCoordinator.prototype.start = async function(tasks) {
+    const hooks = (this as any).hooks;
+    await hooks.onBatchAccepted();
+    const snapshot = JSON.stringify(store.state), count = reports.length;
+    hooks.onProgress("下载：1 MB");
+    assert.equal(status.textContent, "下载：1 MB");
+    assert.equal(JSON.stringify(store.state), snapshot); assert.equal(reports.length, count);
+    p.pause(); assert.equal(hooks.shouldPause(), true);
+    return tasks.map(t => ({ taskId:t.taskId, sourceId:"", uploaded:false, error:"下载已暂停" }));
+  };
+  try {
+    await p.run(options);
+    assert.equal(store.row("new").phase, "pending"); assert.equal(store.row("new").error, "");
+    assert.equal(store.row("new").creationUnconfirmed, undefined); assert.equal(p.busy, false);
+  } finally { FacebookImportCoordinator.prototype.start = start; }
+});
+
+test("pause never clears uncertain source creation", async () => {
+  const { p, store } = setup([fb()]); delete p.facebook;
+  const start = FacebookImportCoordinator.prototype.start;
+  FacebookImportCoordinator.prototype.start = async function(tasks) {
+    await (this as any).hooks.onBatchAccepted();
+    await (this as any).hooks.onSourceCreating(tasks[0].taskId);
+    p.pause();
+    return [{ taskId:tasks[0].taskId, sourceId:"", uploaded:false, error:"上传会话超时" }];
+  };
+  try {
+    await p.run(options);
+    assert.equal(store.row("new").creationUnconfirmed, true);
+    assert.equal(store.row("new").phase, "failed");
+  } finally { FacebookImportCoordinator.prototype.start = start; }
+});
+
+test("media adapter deduplicates download events and never extracts or deletes", async()=>{
+  const lookup=extensionClient.findReusableColabRuntime, call=extensionClient.callColab;
+  const actions:string[]=[], prepared:string[]=[];
+  extensionClient.findReusableColabRuntime=async()=>({type:'control',base_url:'https://example.gradio.live',token:'x'.repeat(40)}) as any;
+  const event=(status, extra={})=>({type:'task',event_id:status,task_id:'task',status,...extra});
+  extensionClient.callColab=async({apiName})=>{
+    actions.push(apiName);
+    if(apiName==='start_batch')return {ok:true};
+    if(apiName==='poll_events')return [event('downloaded',{file_name:'a.mp4',size:10,mime_type:'video/mp4'}),event('downloaded'),event('uploaded',{source_id:'source'}),{type:'complete',event_id:'done',total:1,succeeded:1,failed:0}];
+    return {ok:true};
+  };
+  const hooks={shouldPause:()=>false,onProgress:()=>{},onStage:()=>{},onBatchAccepted:async()=>{},beforeNotebookRequest:()=>{},onSourceCreating:async()=>{},onSourcePrepared:async(id)=>{prepared.push(id);}};
+  try{
+    const adapter=new FacebookImportCoordinator(hooks, (async(action)=>{actions.push(action);return {sourceId:'source',uploadUrl:'https://google.com/upload'};}) as any);
+    const result=await adapter.start([{taskId:'task',postId:'a',url:'https://facebook.com/reel/123'}]);
+    assert.equal(result[0].uploaded,true);assert.deepEqual(prepared,['source']);
+    assert.equal(actions.filter(a=>a==='prepare-remote-media-source').length,1);
+    assert.ok(!actions.includes('extract-existing-sources'));assert.ok(!actions.includes('delete-sources'));
+  }finally{extensionClient.findReusableColabRuntime=lookup;extensionClient.callColab=call;}
+});
+
+test("storage failure in media adapter is not retried as a network request",async()=>{
+  const lookup=extensionClient.findReusableColabRuntime, call=extensionClient.callColab;
+  let polls=0;
+  extensionClient.findReusableColabRuntime=async()=>({type:'control',base_url:'https://example.gradio.live',token:'x'.repeat(40)}) as any;
+  extensionClient.callColab=async({apiName})=> apiName==='start_batch'?{ok:true}:(polls++,[{type:'task',event_id:'downloaded',task_id:'task',status:'downloaded'}]);
+  try{
+    const adapter=new FacebookImportCoordinator({shouldPause:()=>false,onProgress:()=>{},onStage:()=>{},onBatchAccepted:async()=>{},beforeNotebookRequest:()=>{},onSourceCreating:async()=>{throw new Error('storage failed');},onSourcePrepared:async()=>{}});
+    await assert.rejects(adapter.start([{taskId:'task',postId:'a',url:'https://facebook.com/reel/123'}]),/storage failed/);
+    assert.equal(polls,1);
+  }finally{extensionClient.findReusableColabRuntime=lookup;extensionClient.callColab=call;}
 });

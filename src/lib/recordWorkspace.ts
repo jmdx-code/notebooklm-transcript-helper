@@ -1,7 +1,7 @@
 import type { TranscriptRecord } from "@/types/domain";
 import type { FacebookBulkJob } from "@/types/facebookJob";
 import { extractDriveFileId } from "./driveImport";
-import { normalizeFacebookUrl } from "./colabProvider";
+import { socialMediaLink, isSocialPlatform } from "./socialMedia";
 import { stripSourceSuffix } from "./aiTranslation";
 
 export const MAX_ROWS = 1000;
@@ -10,7 +10,7 @@ export type RecordRow = TranscriptRecord & {
   creationUnconfirmed?:boolean;
   translationRequest?: import("./translationTurn").TranslationRequest;
   rowId: string; displayId: string; url: string;
-  provider: "drive" | "facebook" | "existing" | "";
+  provider: "drive" | "facebook" | "instagram" | "tiktok" | "existing" | "";
   locked: boolean; phase: "pending" | "working" | "done" | "failed";
   translationPhase: "pending" | "working" | "done" | "failed";
   note: string; registeredKey?: string;
@@ -36,7 +36,7 @@ export type WorkspaceCommand =
   | { type: "widths"; widths: number[] }
   | { type: "claim" | "release" | "heartbeat"; runId?:string };
 export function providerForUrl(value: string): RecordRow["provider"] {
-  return extractDriveFileId(value) ? "drive" : normalizeFacebookUrl(value) ? "facebook" : "";
+  return extractDriveFileId(value) ? "drive" : socialMediaLink(value)?.platform || "";
 }
 export function newRow(id = "", url = "", rowId: string = crypto.randomUUID()): RecordRow {
   return { rowId, displayId: id.trim(), url: url.trim(), provider: providerForUrl(url.trim()),
@@ -74,7 +74,7 @@ export function isEmptyDraft(row: RecordRow): boolean {
   return !row.locked && !row.displayId.trim() && !row.url.trim() && !row.sourceId && !row.transcript && !row.translation && !row.translationRequest;
 }
 export function isUnstartedColabFailure(row: RecordRow): boolean {
-  return row.provider === "facebook" && row.phase === "failed" && !row.sourceId && !row.transcript && !row.translation
+  return isSocialPlatform(row.provider) && row.phase === "failed" && !row.sourceId && !row.transcript && !row.translation
     && /^未启动 Colab 临时后端[。.]/.test(row.error || "");
 }
 export function retryRequirements(row: RecordRow, current: RowRequirements): RowRequirements {
@@ -85,7 +85,7 @@ export function retryRequirements(row: RecordRow, current: RowRequirements): Row
 export function rowIssue(row: RecordRow): string {
   if(row.creationUnconfirmed && !row.sourceId)return "上次来源创建结果未确认。请先核对 NotebookLM 来源，不能直接重传以免重复创建。";
   if (row.provider === "existing") return "";
-  return !row.url.trim() ? "请填写视频链接" : !providerForUrl(row.url) ? "仅支持公开的 Google Drive / Facebook HTTPS 链接" : "";
+  return !row.url.trim() ? "请填写视频链接" : !providerForUrl(row.url) ? "仅支持公开的 Drive / Facebook / Instagram / TikTok 视频 HTTPS 链接" : "";
 }
 export function emptyWorkspace(notebookId: string): Workspace {
   return { version: 1, notebookId, revision: 0, rows: [], widths: [145, 280, 260, 260] };

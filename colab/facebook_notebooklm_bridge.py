@@ -42,7 +42,8 @@ def _require_python_package(distribution, requirement):
 
 
 _require_python_package("gradio", f"gradio=={GRADIO_VERSION}")
-_require_python_package("yt-dlp", f"yt-dlp=={YT_DLP_VERSION}")
+_require_python_package("yt-dlp", f"yt-dlp[default,curl-cffi]=={YT_DLP_VERSION}")
+_require_python_package("curl-cffi", "curl-cffi==0.16.3")
 
 import gradio as gr
 from yt_dlp import YoutubeDL
@@ -56,6 +57,14 @@ MAX_TASKS = 30
 MAX_WORKERS = 3
 MAX_MEDIA_BYTES = 200 * 1024 * 1024
 UPLOAD_SESSION_TIMEOUT = 15 * 60
+DOWNLOAD_TIMEOUT = 20 * 60
+DOWNLOAD_IDLE_TIMEOUT = 90
+
+# A fresh interpreter isolates blocking network reads and ffmpeg from the server.
+# Only small, rate-limited progress messages cross the pipe; media stays on disk.
+DOWNLOAD_WORKER = globals().get("NLM_DOWNLOAD_WORKER")
+if not DOWNLOAD_WORKER:
+    DOWNLOAD_WORKER = Path(__file__).with_name("media_download_worker.py").read_text(encoding="utf-8")
 
 _lock = threading.RLock()
 _events = []
@@ -125,10 +134,38 @@ def _is_google_upload_url(value):
         return False
 
 
+def _social_url(value):
+    """Same public-link allowlist as the extension; no arbitrary URL downloads."""
+    if _is_facebook_url(value):
+        url = urlparse(str(value))
+        if url.hostname in ("fb.com", "www.fb.com"):
+            url = url._replace(netloc="www.facebook.com")
+        return "facebook", url._replace(fragment="").geturl()
+    try:
+        url = urlparse(str(value).strip())
+        host = (url.hostname or "").lower()
+        if url.scheme != "https" or url.username or url.password or url.port not in (None, 443):
+            return None
+        if host in ("instagram.com", "www.instagram.com", "m.instagram.com"):
+            if re.fullmatch(r"/(?:[A-Za-z0-9_.]+/)?(?:p|reels?|tv)/[A-Za-z0-9_-]+/?", url.path):
+                return "instagram", url._replace(netloc="www.instagram.com", query="", fragment="").geturl()
+        if host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "www.tiktokv.com"):
+            pattern = r"/[A-Za-z0-9_-]+/?" if host in ("vm.tiktok.com", "vt.tiktok.com") else r"/(?:@[^/]+/video/\d+|share/video/\d+|t/[A-Za-z0-9_-]+)/?"
+            if re.fullmatch(pattern, url.path):
+                return "tiktok", url._replace(fragment="").geturl()
+    except ValueError:
+        pass
+    return None
+
+
 def _find_media_file(task_dir):
     ignored = {".part", ".ytdl", ".tmp", ".temp"}
-    files = [item for item in task_dir.iterdir() if item.is_file() and item.suffix.lower() not in ignored]
-    return max(files, key=lambda item: item.stat().st_mtime) if files else None
+    files = [item for item in task_dir.iterdir() if item.is_file()
+             and item.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".wav"}
+             and not re.search(r"\.f[^.]+\.[^.]+$", item.name)]
+    if len(files) > 1:
+        raise RuntimeError("一条记录获得多个媒体文件，无法唯一对应；请使用单视频链接")
+    return files[0] if files else None
 
 
 def _probe_media(path):
@@ -137,13 +174,14 @@ def _probe_media(path):
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if result.returncode != 0:
         raise RuntimeError("ffprobe 无法识别下载文件")
     streams = json.loads(result.stdout or "{}").get("streams") or []
     kinds = {item.get("codec_type") for item in streams}
-    if not kinds.intersection({"audio", "video"}):
-        raise RuntimeError("下载结果不是音频或视频")
+    if "audio" not in kinds:
+        raise RuntimeError("下载结果没有音轨，无法进行语音转录")
     mime = mimetypes.guess_type(path.name)[0] or ("video/mp4" if "video" in kinds else "audio/mpeg")
     if not re.match(r"^(audio|video)/", mime, flags=re.I):
         mime = "video/mp4" if "video" in kinds else "audio/mpeg"
@@ -153,12 +191,6 @@ def _probe_media(path):
 def _download(task, task_dir):
     post_id = _safe_name(task.get("postId"), f"video_{uuid.uuid4().hex[:12]}")
 
-    def enforce_size(progress):
-        downloaded = int(progress.get("downloaded_bytes") or 0)
-        estimated = int(progress.get("total_bytes") or progress.get("total_bytes_estimate") or 0)
-        if max(downloaded, estimated) > MAX_MEDIA_BYTES:
-            raise RuntimeError(f"媒体超过 {MAX_MEDIA_BYTES // (1024 * 1024)} MB 上限")
-
     options = {
         "outtmpl": str(task_dir / f"{post_id}.%(ext)s"),
         "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
@@ -166,21 +198,22 @@ def _download(task, task_dir):
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "concurrent_fragment_downloads": 4,
+        "retries": 1,
+        "fragment_retries": 1,
+        "extractor_retries": 1,
+        "socket_timeout": 25,
+        "skip_unavailable_fragments": False,
+        "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_MEDIA_BYTES,
-        "progress_hooks": [enforce_size],
     }
-    with YoutubeDL(options) as downloader:
-        media_url = urlparse(task["url"])
-        if media_url.hostname in ("fb.com", "www.fb.com"):
-            media_url = media_url._replace(netloc="www.facebook.com")
-        info = downloader.extract_info(media_url.geturl(), download=True)
+    link = _social_url(task["url"])
+    if not link:
+        raise RuntimeError("不支持的视频链接")
+    info = _run_download_worker(task, options, link[1])
     path = _find_media_file(task_dir)
     if not path:
         raise RuntimeError("下载完成但没有找到媒体文件")
-    if path.stat().st_size > MAX_MEDIA_BYTES:
+    if not 0 < path.stat().st_size <= MAX_MEDIA_BYTES:
         raise RuntimeError(f"媒体超过 {MAX_MEDIA_BYTES // (1024 * 1024)} MB 上限")
     if task.get("autoId"):
         discovered_id = _safe_name((info or {}).get("id"), post_id)
@@ -189,6 +222,72 @@ def _download(task, task_dir):
             path.rename(named_path)
             path = named_path
     return path, _probe_media(path)
+
+
+def _run_download_worker(task, options, url):
+    import signal
+    process = subprocess.Popen([sys.executable, "-u", "-c", DOWNLOAD_WORKER],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, start_new_session=True)
+    output = queue.Queue(maxsize=64)
+    def read_output():
+        for line in process.stdout:
+            if line.startswith(("NLM_PROGRESS:", "NLM_RESULT:", "NLM_ERROR:", "NLM_PHASE:")):
+                output.put(line)
+        output.put(None)
+    threading.Thread(target=read_output, daemon=True).start()
+    started = last_activity = time.monotonic()
+    last_progress = None
+    downloading = False
+    phase = "解析地址"
+    phase_started = started
+    result = None
+    try:
+        process.stdin.write(json.dumps({"options": options, "url": url, "limit": MAX_MEDIA_BYTES}) + "\n")
+        process.stdin.close()
+        while True:
+            now = time.monotonic()
+            if _cancelled.is_set():
+                raise RuntimeError("下载已暂停，尚未创建 NotebookLM 来源")
+            if now - started >= DOWNLOAD_TIMEOUT:
+                raise RuntimeError("下载超过 20 分钟，已停止；请稍后重试")
+            if downloading and now - last_activity >= DOWNLOAD_IDLE_TIMEOUT:
+                raise RuntimeError("下载连续 90 秒没有进度，已停止；请稍后重试")
+            if phase != "下载" and now - phase_started >= 180:
+                raise RuntimeError(f"{phase}超过 3 分钟，已停止；请稍后重试")
+            try:
+                line = output.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                if process.wait(timeout=5) != 0 or result is None:
+                    raise RuntimeError("下载进程异常退出")
+                return result
+            prefix, raw = line.split(":", 1)
+            data = json.loads(raw)
+            if prefix == "NLM_ERROR":
+                raise RuntimeError(data)
+            if prefix == "NLM_RESULT":
+                result = data
+            if prefix == "NLM_PHASE":
+                phase = "下载"
+            if prefix == "NLM_PROGRESS":
+                downloading = not data.get("finished", False)
+                phase = "下载" if downloading else "合并处理"
+                phase_started = now
+                progress = (data.get("file"), data["bytes"])
+                if progress != last_progress:
+                    last_activity = now
+                    last_progress = progress
+                _emit("task", task_id=task["taskId"], status="downloading",
+                      downloaded_bytes=data["bytes"], total_bytes=data["total"], speed=data["speed"])
+    finally:
+        # Kill the process group, including a possible ffmpeg child, before cleanup.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def _process_task(task):
@@ -205,7 +304,16 @@ def _process_task(task):
 
         session_queue = _upload_sessions.setdefault(task_id, queue.Queue(maxsize=1))
         try:
-            upload = session_queue.get(timeout=UPLOAD_SESSION_TIMEOUT)
+            deadline = time.monotonic() + UPLOAD_SESSION_TIMEOUT
+            while True:
+                if _cancelled.is_set():
+                    raise RuntimeError("任务已暂停")
+                try:
+                    upload = session_queue.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        raise
         except queue.Empty:
             raise RuntimeError("等待 NotebookLM 上传会话超时")
         if upload.get("error"):
@@ -268,8 +376,8 @@ def start_batch(tasks_json, token):
         seen = set()
         for item in tasks:
             task_id = str(item.get("taskId") or "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task_id) or task_id in seen or not _is_facebook_url(item.get("url")):
-                raise gr.Error("Invalid Facebook task payload")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task_id) or task_id in seen or not _social_url(item.get("url")):
+                raise gr.Error("Invalid social media task payload")
             seen.add(task_id)
             clean_tasks.append({"taskId": task_id, "postId": _safe_name(item.get("postId"), task_id), "url": item["url"], "autoId": bool(item.get("autoId"))})
         task_ids = tuple(item["taskId"] for item in clean_tasks)
@@ -296,7 +404,7 @@ def health(token):
         "protocol": PROTOCOL,
         "sessionId": SESSION_ID,
         "busy": _batch_running,
-        "capabilities": ["shutdown"],
+        "capabilities": ["shutdown", "download:instagram", "download:tiktok"],
     }, separators=(",", ":"))
 
 
@@ -474,7 +582,7 @@ control_event = {
     "session_id": SESSION_ID,
     "base_url": share_url,
     "token": TOKEN,
-    "capabilities": ["shutdown"],
+    "capabilities": ["shutdown", "download:instagram", "download:tiktok"],
 }
 print("NLM_BRIDGE:" + json.dumps(control_event, ensure_ascii=False, separators=(",", ":")), flush=True)
 try:

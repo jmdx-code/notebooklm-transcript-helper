@@ -21,7 +21,7 @@ export class RecordGrid {
     host.classList.add("nr-grid"); host.setAttribute("role", "grid"); host.setAttribute("aria-label", "视频转录记录表"); host.tabIndex = 0;
     host.innerHTML = '<div class="nr-grid-scroll"><div class="nr-grid-head" role="row"></div><div class="nr-grid-body"></div></div>';
     this.viewport = host.querySelector(".nr-grid-scroll")!; this.head = host.querySelector(".nr-grid-head")!; this.body = host.querySelector(".nr-grid-body")!;
-    this.head.innerHTML = '<label><input type="checkbox" aria-label="全选记录"></label>' + ["ID（可留空）", "视频链接 · Drive / Facebook", "原文转录", "中文翻译"].map((name, i) => `<div role="columnheader">${name}<span class="nr-resize" data-resize="${i}" title="拖动调整列宽"></span></div>`).join("");
+    this.head.innerHTML = '<label><input type="checkbox" aria-label="全选记录"></label>' + ["ID（可留空）", "视频链接 · Drive / Facebook / IG / TikTok", "原文转录", "中文翻译"].map((name, i) => `<div role="columnheader">${name}<span class="nr-resize" data-resize="${i}" title="拖动调整列宽"></span></div>`).join("");
     this.head.querySelector("input")!.addEventListener("change", (event) => {
       this.selected.clear(); if ((event.target as HTMLInputElement).checked) store.state.rows.forEach((r) => this.selected.add(r.rowId)); this.render();
     });
@@ -89,7 +89,7 @@ export class RecordGrid {
       for (let col = 0; col < 4; col++) {
         const cell = document.createElement("div"); cell.className = "nr-cell"; cell.dataset.cell = ""; cell.dataset.row = String(index); cell.dataset.col = String(col); cell.setAttribute("role", "gridcell");
         const text = document.createElement("span"); text.className = "nr-cell-text";
-        text.textContent = row?.[fields[col]] || (col === 0 ? "ID（可留空）" : col === 1 ? "粘贴 Drive 或 Facebook 链接" : "");
+        text.textContent = row?.[fields[col]] || (col === 0 ? "ID（可留空）" : col === 1 ? "粘贴 Drive / Facebook / IG / TikTok 链接" : "");
         if (!row?.[fields[col]]) text.classList.add("nr-placeholder"); cell.append(text);
         if (row) {
           const note = col === 1 ? rowIssue(row) || row.note : col === 2 ? row.error : col === 3 ? row.translationError : row.registrationError;
