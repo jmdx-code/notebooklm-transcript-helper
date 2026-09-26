@@ -1,6 +1,8 @@
 import type { SourceControl, SourceSelection, TranscriptRecord } from "@/types/domain";
 
 export const CHAT_INPUT_LABELS = ["查询框", "查詢方塊", "Query box"] as const;
+const CHAT_PANEL_SELECTORS = ["chat-panel", ".chat-panel"] as const;
+const CHAT_SUBMIT_SELECTORS = ['.submit-button button', 'button.submit-button', 'button[type="submit"]'] as const;
 
 export function getSourceControls(doc: Document): SourceControl[] {
   return Array.from(doc.querySelectorAll(".single-source-container"))
@@ -98,7 +100,7 @@ export function sourcesAreSelected(records: TranscriptRecord[], doc: Document): 
 }
 
 export function findChatInput(doc: Document, panelRoot: Element | null): HTMLTextAreaElement | null {
-  const chatPanel = doc.querySelector(".chat-panel");
+  const chatPanel = findChatPanel(null, doc);
   const outsidePluginPanel = (textarea: HTMLTextAreaElement) => !(panelRoot && panelRoot.contains(textarea));
   const scopedCandidates = chatPanel
     ? Array.from(chatPanel.querySelectorAll<HTMLTextAreaElement>("textarea")).filter(outsidePluginPanel)
@@ -109,14 +111,22 @@ export function findChatInput(doc: Document, panelRoot: Element | null): HTMLTex
     .filter((textarea) => {
       if (!outsidePluginPanel(textarea)) return false;
       const form = textarea.closest("form");
-      return Boolean(form && form.querySelector('button[type="submit"]'));
+      return Boolean(form && CHAT_SUBMIT_SELECTORS.some(selector => form.querySelector(selector)));
     });
   return [...scopedCandidates, ...labelledCandidates, ...structuralCandidates]
     .find((element) => isUsableControl(element, doc)) || null;
 }
 
 export function findChatPanel(input: HTMLTextAreaElement | null, doc: Document): Element | null {
-  return doc.querySelector(".chat-panel") || input?.closest(".chat-panel") || null;
+  for (const selector of CHAT_PANEL_SELECTORS) {
+    const panel = input?.closest(selector);
+    if (panel) return panel;
+  }
+  for (const selector of CHAT_PANEL_SELECTORS) {
+    const panel = doc.querySelector(selector);
+    if (panel) return panel;
+  }
+  return null;
 }
 
 export function isNotebookAiGenerating(
@@ -146,23 +156,25 @@ export function findChatSubmit(
   doc: Document,
   panelRoot: Element | null
 ): HTMLButtonElement | null {
-  const scopes = [input.closest("form"), chatPanel].filter((scope): scope is Element => Boolean(scope));
-  for (const scope of scopes) {
-    const submit = Array.from(scope.querySelectorAll<HTMLButtonElement>('button[type="submit"]'))
-      .find((element) => isUsableControl(element, doc));
-    if (submit) return submit;
-  }
-  return Array.from(doc.querySelectorAll<HTMLButtonElement>('button[type="submit"]'))
-    .filter((button) => !(panelRoot && panelRoot.contains(button)))
-    .find((element) => isUsableControl(element, doc)) || null;
+  // Never escape an existing input form: another form may contain an unrelated submit.
+  const scope = input.closest("form") || chatPanel;
+  if (!scope) return null;
+  const candidates = [...new Set(CHAT_SUBMIT_SELECTORS.flatMap(selector =>
+    Array.from(scope.querySelectorAll<HTMLButtonElement>(selector))))]
+    .filter(button => !(panelRoot && panelRoot.contains(button)) && isUsableControl(button, doc));
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 export function isUsableControl(element: HTMLElement | null, doc: Document): boolean {
   if (!element || ("disabled" in element && Boolean(element.disabled)) || element.hidden) return false;
-  if (element.getAttribute("aria-hidden") === "true") return false;
+  if (element.getAttribute("aria-disabled") === "true") return false;
   const view = doc.defaultView || window;
-  const style = view.getComputedStyle(element);
-  return style.display !== "none" && style.visibility !== "hidden";
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hidden || node.getAttribute("aria-hidden") === "true") return false;
+    const style = view.getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
 }
 
 export function getAiResponseTexts(responseRoot: ParentNode): string[] {

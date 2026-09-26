@@ -63,6 +63,61 @@ test("findChatInput supports the Traditional Chinese label fallback", () => {
   assert.equal(notebookDom.findChatInput(doc, null), input);
 });
 
+test("new chat-panel and nested submit button work without localized labels or submit type", () => {
+  const submit = createControl();
+  const form = {
+    querySelector: (s: string) => s === '.submit-button button' ? submit : null,
+    querySelectorAll: (s: string) => s === '.submit-button button' ? [submit] : []
+  };
+  const input = createControl({ closest: (s: string) => s === 'form' ? form : s === 'chat-panel' ? chatPanel : null });
+  const chatPanel = { querySelectorAll: (s: string) => s === 'textarea' ? [input] : [] };
+  const doc = createDocument({
+    querySelector: (s: string) => s === 'chat-panel' ? chatPanel : null,
+    querySelectorAll: (s: string) => s === 'textarea' ? [input] : []
+  });
+  assert.equal(notebookDom.findChatPanel(input, doc), chatPanel);
+  assert.equal(notebookDom.findChatInput(doc, null), input);
+  assert.equal(notebookDom.findChatSubmit(input, chatPanel as any, doc, null), submit);
+  doc.querySelector = () => null;
+  assert.equal(notebookDom.findChatInput(doc, null), input, 'structural fallback recognizes the new button');
+});
+
+test("submit lookup rejects disabled, hidden, plugin and ambiguous controls", () => {
+  const submit = createControl();
+  const disabled = createControl({ disabled: true });
+  const hidden = createControl({ parentElement: createControl({ hidden: true }) });
+  const ariaDisabled = createControl({ getAttribute: (s: string) => s === 'aria-disabled' ? 'true' : null });
+  const plugin = createControl();
+  let buttons = [submit, disabled, hidden, ariaDisabled, plugin];
+  const form = { querySelectorAll: () => buttons };
+  const input = createControl({ closest: () => form });
+  const doc = createDocument();
+  const panel = { contains: (element: unknown) => element === plugin } as any;
+  assert.equal(notebookDom.findChatSubmit(input, null, doc, panel), submit, 'overlapping selectors are deduplicated');
+  buttons = [...buttons, createControl()];
+  assert.equal(notebookDom.findChatSubmit(input, null, doc, panel), null);
+  buttons = [disabled, hidden, ariaDisabled, plugin];
+  assert.equal(notebookDom.findChatSubmit(input, null, doc, panel), null);
+});
+
+test("submit lookup does not escape the input form or fall back to unrelated global buttons", () => {
+  const unrelated = createControl();
+  const chatPanel = { querySelectorAll: () => [unrelated] };
+  const doc = createDocument({ querySelectorAll: () => [unrelated] });
+  const input = createControl({ closest: () => ({ querySelectorAll: () => [] }) });
+  assert.equal(notebookDom.findChatSubmit(input, chatPanel as any, doc, null), null);
+  input.closest = () => null;
+  assert.equal(notebookDom.findChatSubmit(input, null, doc, null), null);
+  assert.equal(notebookDom.findChatSubmit(input, chatPanel as any, doc, null), unrelated);
+});
+
+test("findChatPanel prefers the input's own panel over another document panel", () => {
+  const own = {}, other = {};
+  const input = createControl({ closest: (s: string) => s === '.chat-panel' ? own : null });
+  const doc = createDocument({ querySelector: () => other });
+  assert.equal(notebookDom.findChatPanel(input, doc), own);
+});
+
 test("findChatInput ignores textareas rendered inside the extension panel", () => {
   const pluginInput = createControl({ closest: () => null });
   const realInput = createControl({ closest: () => null });
