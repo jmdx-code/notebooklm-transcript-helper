@@ -80,6 +80,8 @@ async function startControlCall(
       try {
         const response = await fetch(`${baseUrl}${path}`, {
           method: "POST",
+          redirect: "error",
+          credentials: "omit",
           headers: controlHeaders(baseUrl, { "Content-Type": "application/json" }),
           body,
           signal: AbortSignal.timeout(timeoutMs)
@@ -112,6 +114,8 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts: number, 
     try {
       const response = await fetch(url, {
         ...init,
+        redirect: "error",
+        credentials: "omit",
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (response.ok || !RETRYABLE_CONTROL_STATUSES.has(response.status)) return response;

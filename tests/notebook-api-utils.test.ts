@@ -2,6 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as utils from "../src/lib/notebookApi";
 
+test("RPC diagnostics expose size and shape without transcript or credential contents", () => {
+  const summary = utils.summarizePayload(["private transcript", { token: "secret credential" }]);
+  assert.equal(summary.type, "array");
+  assert.equal(summary.length, 2);
+  assert.ok(summary.serializedChars > 0);
+  assert.doesNotMatch(JSON.stringify(summary), /private transcript|secret credential/);
+});
+
 const PROJECT_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const SOURCE_ID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const BLOB_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc";

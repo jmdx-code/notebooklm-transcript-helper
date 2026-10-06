@@ -77,7 +77,7 @@ export function extractRpcPayload(
   error.debug = {
     rpcid,
     chunks: summarizePayload(chunks),
-    responsePreview: String(text || "").slice(0, 1500)
+    responseChars: String(text || "").length
   };
   throw error;
 }
@@ -265,7 +265,7 @@ export function summarizePayload(payload: unknown) {
   return {
     type: Array.isArray(payload) ? "array" : typeof payload,
     length: Array.isArray(payload) ? payload.length : undefined,
-    preview: text.length > 1200 ? `${text.slice(0, 1200)}...` : text
+    serializedChars: text.length
   };
 }
 

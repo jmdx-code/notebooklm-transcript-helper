@@ -76,6 +76,12 @@ test("TSV preserves multiline Unicode, quotes, blank cells and tabs", () => {
   assert.deepEqual(parseTsv(serializeTsv(rows)), rows);
   assert.deepEqual(parseTsv(`a\tb\r\nc\td\r\n`), [["a", "b"], ["c", "d"]]);
 });
+test("TSV neutralizes spreadsheet formulas without mutating stored values", () => {
+  const rows = [["=HYPERLINK(\"https://evil.test\",\"click\")", "+1", "-2", "@SUM(A1)", " \t=1", "\n=2", "\ttext", "ordinary", "'already safe", ""]];
+  const original = structuredClone(rows);
+  assert.deepEqual(parseTsv(serializeTsv(rows)), [[...rows[0].slice(0, 7).map((cell) => `'${cell}`), ...rows[0].slice(7)]]);
+  assert.deepEqual(rows, original);
+});
 test("registration receipt is a bounded fingerprint of all exported content", async () => {
   const row = newRow("id"); row.transcript = "long".repeat(10000);
   const first = await registrationKey(row); assert.equal(first.length, 64);

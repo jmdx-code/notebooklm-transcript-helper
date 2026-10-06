@@ -23,8 +23,6 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
-
 GRADIO_VERSION = "6.26.0"
 YT_DLP_VERSION = "2026.8.19"
 LOCALTUNNEL_VERSION = "2.0.2"
@@ -44,7 +42,11 @@ def _require_python_package(distribution, requirement):
 _require_python_package("gradio", f"gradio=={GRADIO_VERSION}")
 _require_python_package("yt-dlp", f"yt-dlp[default,curl-cffi]=={YT_DLP_VERSION}")
 _require_python_package("curl-cffi", "curl-cffi==0.16.3")
+_require_python_package("requests", "requests==2.33.0")
+_require_python_package("urllib3", "urllib3==2.8.0")
+_require_python_package("idna", "idna==3.15")
 
+import requests
 import gradio as gr
 from yt_dlp import YoutubeDL
 
@@ -79,7 +81,8 @@ _shutdown_requested = False
 
 
 def _clean(value, limit=500):
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = re.sub(r"https?://\S+", "[url omitted]", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
 
 
@@ -124,7 +127,7 @@ def _is_google_upload_url(value):
     try:
         url = urlparse(str(value))
         host = (url.hostname or "").lower()
-        return url.scheme == "https" and (
+        return url.scheme == "https" and not url.username and not url.password and url.port in (None, 443) and (
             host == "google.com"
             or host.endswith(".google.com")
             or host == "googleusercontent.com"
@@ -335,6 +338,7 @@ def _process_task(task):
                     "X-Goog-Upload-Offset": "0",
                 },
                 timeout=(30, 60 * 60),
+                allow_redirects=False,
             )
         if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Google 上传失败（HTTP {response.status_code}）")
@@ -566,7 +570,7 @@ _, local_url, _ = app.queue(default_concurrency_limit=8, max_size=64).launch(
     share=False,
     prevent_thread_lock=True,
     quiet=True,
-    show_error=True,
+    show_error=False,
     inline=False,
     footer_links=[],
 )
@@ -592,7 +596,7 @@ try:
         ensure_ascii=True,
         separators=(",", ":"),
     )
-    display(Javascript(f"window.parent.postMessage({browser_message}, '*');"))
+    display(Javascript(f"window.parent.postMessage({browser_message}, 'https://colab.research.google.com');"))
 except Exception:
     # The printed bridge record remains as a compatibility fallback.
     pass

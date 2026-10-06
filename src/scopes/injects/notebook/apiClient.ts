@@ -20,7 +20,6 @@ export type NotebookAction =
 
 export type ProgressHandler = (stage: string, detail?: Record<string, unknown>) => void;
 
-  const MAX_BODY_CHARS = 1200;
   const UPLOAD_MAX_ATTEMPTS = 3;
   const UPLOAD_RETRY_BASE_DELAY_MS = 1200;
   const RPC = {
@@ -454,14 +453,14 @@ export async function callNotebookApi(
         error.debug = {
           status: response.status,
           statusText: response.statusText,
-          body: text.slice(0, 1000)
+          bodyChars: text.length
         };
         throw error;
       }
       if (!/ok|enqueued|final/i.test(text)) {
-        sendLog("api", "warn", "Upload finalize response was unexpected.", { response: text.slice(0, 500) });
+        sendLog("api", "warn", "Upload finalize response was unexpected.", { responseChars: text.length });
       } else {
-        sendLog("api", "debug", "Upload finalized.", { response: text.slice(0, 300) });
+        sendLog("api", "debug", "Upload finalized.", { responseChars: text.length });
       }
     }
 
@@ -582,7 +581,7 @@ export async function callNotebookApi(
         error.debug = {
           status: response.status,
           statusText: response.statusText,
-          body: text.slice(0, 1500)
+          bodyChars: text.length
         };
         throw error;
       }
@@ -590,7 +589,7 @@ export async function callNotebookApi(
       const rpcPayload = extractRpcPayload(text, rpcid, (error, line) => {
         sendLog("parser", "warn", "Could not parse batchexecute chunk.", {
           error: error.message,
-          preview: String(line || "").slice(0, 300)
+          chunkChars: String(line || "").length
         });
       });
       sendLog("api", "debug", "RPC completed.", {
@@ -617,7 +616,7 @@ export async function callNotebookApi(
   async function readResponsePreview(response) {
     try {
       const text = await response.text();
-      return text.slice(0, 1000);
+      return `[response body omitted: ${text.length} chars]`;
     } catch (error) {
       return `[unreadable response body: ${error.message}]`;
     }
@@ -803,6 +802,6 @@ export async function callNotebookApi(
     return {
       type: Array.isArray(payload) ? "array" : typeof payload,
       length: Array.isArray(payload) ? payload.length : undefined,
-      preview: text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}...` : text
+      serializedChars: text.length
     };
   }

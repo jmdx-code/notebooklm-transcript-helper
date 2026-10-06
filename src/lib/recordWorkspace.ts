@@ -176,6 +176,9 @@ export function parseTsv(text: string): string[][] {
   if (cell || row.length) { row.push(cell); rows.push(row); } return rows;
 }
 export function serializeTsv(rows: string[][]): string {
-  return rows.map((row) => row.map((cell) => /[\t\r\n"]/.test(cell)
-    ? `"${cell.replace(/"/g, '""')}"` : cell).join("\t")).join("\n");
+  return rows.map((row) => row.map((cell) => {
+    // Spreadsheet paste can interpret formulas after leading whitespace/control characters.
+    const safe = /^[\s\u0000-\u001f]*[=+\-@]/.test(cell) || /^[\t\r\n]/.test(cell) ? `'${cell}` : cell;
+    return /[\t\r\n"]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+  }).join("\t")).join("\n");
 }

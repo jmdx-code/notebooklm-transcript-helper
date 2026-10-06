@@ -58,6 +58,14 @@ export function registerMessages(): void {
 }
 
 async function handleRuntimeRequest(action: string | undefined, payload: any, sender: chrome.runtime.MessageSender): Promise<unknown> {
+  if (sender.id !== chrome.runtime.id) throw new Error("扩展消息来源无效。");
+  if (["loadFacebookJob", "saveFacebookJob", "updateFacebookJobActiveSources", "updateFacebookJobProgress", "clearFacebookJob"].includes(action || "")) {
+    if (!isNotebookSender(sender) || sender.tab?.id === undefined) throw new Error("任务请求来源无效。");
+    const notebookId = String((action === "saveFacebookJob" ? payload?.job?.notebookId
+      : action === "updateFacebookJobProgress" ? payload?.progress?.notebookId : payload?.notebookId) || "");
+    const liveTab = await chrome.tabs.get(sender.tab.id);
+    validateWorkspaceAccess(sender, liveTab.url, notebookId);
+  }
   if (action === "loadWorkspace" || action === "changeWorkspace") {
     if (!isNotebookSender(sender) || sender.tab?.id === undefined) throw new Error("记录请求来源无效。");
     const notebookId = String(payload?.notebookId || "");
@@ -66,7 +74,10 @@ async function handleRuntimeRequest(action: string | undefined, payload: any, se
     return action === "loadWorkspace" ? loadWorkspace(notebookId)
       : changeWorkspace(notebookId, payload.revision, payload.command, sender.tab.id);
   }
-  if (action === "upsertSheet") return handleSheetUpsert(payload as SheetUpsertRequest);
+  if (action === "upsertSheet") {
+    if (!isNotebookSender(sender)) throw new Error("表格写入请求来源无效。");
+    return handleSheetUpsert(payload as SheetUpsertRequest);
+  }
   if (action === "loadFacebookJob") {
     if (!isNotebookSender(sender)) throw new Error("Facebook 任务查询来源无效。");
     return loadFacebookJob(String(payload?.notebookId || ""));
@@ -462,7 +473,7 @@ async function broadcastNotebookEvent(sessionId: string, event: unknown): Promis
 function isNotebookSender(sender: chrome.runtime.MessageSender): boolean {
   try {
     const url = new URL(String(sender.url || sender.tab?.url || ""));
-    return url.protocol === "https:" && ["notebook.google.com", "notebooklm.google.com"].includes(url.hostname);
+    return sender.frameId === 0 && url.protocol === "https:" && !url.port && ["notebook.google.com", "notebooklm.google.com"].includes(url.hostname);
   } catch {
     return false;
   }

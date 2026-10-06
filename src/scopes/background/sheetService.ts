@@ -10,7 +10,6 @@ export type BackgroundSheetUpsertRequest = {
 type RequestError = Error & {
   code?: string;
   httpStatus?: number;
-  responsePreview?: string;
 };
 
 export async function upsertSheetRecords(request: BackgroundSheetUpsertRequest): Promise<unknown> {
@@ -45,7 +44,6 @@ export async function upsertSheetRecords(request: BackgroundSheetUpsertRequest):
     const error = new Error(`表格服务返回的不是 JSON（HTTP ${response.status}）。`) as RequestError;
     error.code = "NON_JSON_RESPONSE";
     error.httpStatus = response.status;
-    error.responsePreview = text.slice(0, 300);
     throw error;
   }
 }

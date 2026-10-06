@@ -15,11 +15,16 @@ from urllib.parse import urlparse
 
 source = Path(__file__).resolve().parents[1] / "colab/facebook_notebooklm_bridge.py"
 tree = ast.parse(source.read_text(encoding="utf-8"))
-names = {"_is_facebook_url", "_social_url", "_find_media_file", "_probe_media", "_run_download_worker"}
+names = {"_is_facebook_url", "_is_google_upload_url", "_social_url", "_find_media_file", "_probe_media", "_run_download_worker"}
 scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes)
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), str(source), "exec"), scope)
 
 class BridgeTests(unittest.TestCase):
+    def test_google_upload_urls(self):
+        for value in ["https://notebooklm.google.com/upload/_/?upload_id=test", "https://upload.googleusercontent.com/path"]:
+            self.assertTrue(scope['_is_google_upload_url'](value))
+        for value in ["http://notebooklm.google.com/upload", "https://user:pass@google.com/upload", "https://google.com:8080/upload", "https://google.com.evil.test/upload", "https://127.0.0.1/upload"]:
+            self.assertFalse(scope['_is_google_upload_url'](value))
     def setUp(self):
         self.signal_patch = patch('signal.SIGKILL', 9, create=True)
         self.signal_patch.start()
