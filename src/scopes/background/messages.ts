@@ -6,7 +6,7 @@ import {
   runtimeStateLabel,
   type ColabRuntimeSnapshot
 } from "@/lib/colabRuntime";
-import { decodeColabControlValue, supportsColabShutdown } from "@/lib/colabProvider";
+import { decodeColabControlValue, parseBridgeEvent, supportsColabShutdown } from "@/lib/colabProvider";
 import { schema, type SchemaType } from "@/schema";
 import type { ColabApiRequest, SheetUpsertRequest } from "@/types/messages";
 import { useStorageLocal } from "@webextkits/storage-local";
@@ -146,11 +146,13 @@ async function startSingletonColabRuntimeUnlocked(): Promise<{ tabId: number; re
 
   if (target?.id !== undefined) {
     const runtime = await queryColabTab(target.id);
-    const sessionId = String(runtime?.sessionId || getColabSessionId(target.url));
+    const sessionId = String(runtime?.sessionId || getColabSessionId(target.url) || (stored?.tabId === target.id ? stored.sessionId : ""));
+    const event = parseBridgeEvent(runtime?.event ?? (stored?.tabId === target.id ? stored.controlEvent : null));
     const startedAt = Number(runtime?.startedAt) || stored?.startedAt || now;
     if (isValidColabSessionId(sessionId)) {
-      if (runtime?.event && await isHealthyControlEvent(runtime.event, sessionId)) {
-        await writeColabRuntime({ tabId: target.id, sessionId, state: "ready", startedAt, lastSeenAt: now });
+      if (event?.type === "control" && event.session_id === sessionId) {
+        if (!await isHealthyControlEvent(event, sessionId)) throw new Error("Colab 已启动，但控制通道暂时无法连接。请先检查原 Colab 标签，稍后重试；未重新启动运行时。");
+        await writeColabRuntime({ tabId: target.id, sessionId, state: "ready", startedAt, lastSeenAt: now, controlEvent: event });
         await focusTab(target.id, target.windowId);
         await closeDuplicateColabTabs(helperTabs, target.id);
         return { tabId: target.id, ready: true, restarted: false, state: "ready", canStop: true };
@@ -201,8 +203,8 @@ async function stopSingletonColabRuntime(): Promise<{ stopped: true; alreadyStop
   for (const tab of ordered) {
     if (tab.id === undefined) continue;
     const response = await queryColabTab(tab.id);
-    const sessionId = String(response?.sessionId || "");
-    const event = response?.event;
+    const sessionId = String(response?.sessionId || (stored?.tabId === tab.id ? stored.sessionId : ""));
+    const event = parseBridgeEvent(response?.event ?? (stored?.tabId === tab.id ? stored.controlEvent : null));
     if (event?.type !== "control" || event.session_id !== sessionId || !isValidColabSessionId(sessionId)) continue;
     try {
       const result = decodeColabControlValue(await callColabControl({
@@ -232,13 +234,21 @@ async function stopSingletonColabRuntime(): Promise<{ stopped: true; alreadyStop
 }
 
 async function queryColabTab(tabId: number): Promise<any | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const response = await chrome.tabs.sendMessage(tabId, { channel: "nlm-colab-runtime-query" });
+    // A background Colab renderer may be frozen. Do not wait for it to wake
+    // before checking the Python service with the saved control event.
+    const response: any = await Promise.race([
+      chrome.tabs.sendMessage(tabId, { channel: "nlm-colab-runtime-query" }, { frameId: 0 }),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 1_500); })
+    ]);
     const sessionId = String(response?.sessionId || "");
     if (!isValidColabSessionId(sessionId)) return null;
     return response;
   } catch {
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -265,12 +275,17 @@ function getColabSessionId(value: string | undefined): string {
 async function findReusableColabRuntime(): Promise<unknown> {
   const [stored, tabs] = await Promise.all([readColabRuntime(), findColabHelperTabs()]);
   const ordered = orderHelperTabs(tabs, stored);
+  let connectionFailed = false;
+  let pendingState: string | undefined;
   for (const tab of ordered) {
     if (tab.id === undefined) continue;
     const response = await queryColabTab(tab.id);
-    const sessionId = String(response?.sessionId || "");
-    const event = response?.event;
-    if (event?.type !== "control" || event.session_id !== sessionId) continue;
+    const sessionId = String(response?.sessionId || (stored?.tabId === tab.id ? stored.sessionId : ""));
+    const event = parseBridgeEvent(response?.event ?? (stored?.tabId === tab.id ? stored.controlEvent : null));
+    if (event?.type !== "control" || event.session_id !== sessionId) {
+      pendingState = response?.state || pendingState;
+      continue;
+    }
     if (typeof event.base_url !== "string" || typeof event.token !== "string") continue;
     if (!await isHealthyControlEvent(event, sessionId)) {
       await writeColabRuntime({
@@ -278,23 +293,32 @@ async function findReusableColabRuntime(): Promise<unknown> {
         sessionId,
         state: "stale",
         startedAt: Number(response?.startedAt) || stored?.startedAt || Date.now(),
-        lastSeenAt: Date.now(),
+        lastSeenAt: stored?.tabId === tab.id ? stored.lastSeenAt : 0,
+        controlEvent: event,
         error: "Colab 控制通道健康检查失败。"
       });
-      return null;
+      connectionFailed = true;
+      continue;
     }
     await writeColabRuntime({
       tabId: tab.id,
       sessionId,
       state: "ready",
       startedAt: Number(response?.startedAt) || stored?.startedAt || Date.now(),
-      lastSeenAt: Date.now()
+      lastSeenAt: Date.now(),
+      controlEvent: event
     });
     return event;
+  }
+  if (connectionFailed) throw new Error("Colab 已启动，但控制通道暂时无法连接。请确认 Colab 仍在运行，稍后点击开始 / 继续；本批尚未开始。");
+  if (ordered.length) {
+    if (pendingState === "failed") throw new Error("Colab 页面已打开，但后端启动失败。请查看 Colab 单元格错误后重新启动；本批尚未开始。");
+    throw new Error("Colab 页面已打开，后端尚未确认就绪。请等待页面显示控制通道已就绪后点击开始 / 继续；本批尚未开始。");
   }
   if (stored) {
     await updateColabRuntime((current) => current ? { ...current, state: "stale", error: "Colab 标签或控制通道不可用。" } : null);
   }
+  if (stored) throw new Error("已登记的 Colab 会话暂时无法恢复。请切换到 Colab 标签确认运行状态，再点击开始 / 继续；本批尚未开始。");
   return null;
 }
 
@@ -304,10 +328,14 @@ async function getColabRuntimeStatus(): Promise<{ state: string; label: string; 
   try {
     await chrome.tabs.get(stored.tabId);
     const response = await queryColabTab(stored.tabId);
-    if (response?.event?.type === "control" && response.event.session_id === stored.sessionId) {
-      const ready = { ...stored, state: "ready" as const, lastSeenAt: Date.now(), error: undefined };
+    const event = parseBridgeEvent(response?.event ?? stored.controlEvent);
+    if (event?.type === "control" && event.session_id === stored.sessionId && (!response?.sessionId || response.sessionId === stored.sessionId)) {
+      const healthy = await isHealthyControlEvent(event, stored.sessionId);
+      const ready = { ...stored, state: healthy ? "ready" as const : "stale" as const,
+        lastSeenAt: healthy ? Date.now() : stored.lastSeenAt, controlEvent: event,
+        error: healthy ? undefined : "Colab 已启动，但控制通道暂时无法连接。" };
       await writeColabRuntime(ready);
-      return { state: ready.state, label: runtimeStateLabel(ready.state), tabId: ready.tabId, canStop: supportsColabShutdown(response.event) };
+      return { state: ready.state, label: runtimeStateLabel(ready.state), tabId: ready.tabId, error: ready.error, canStop: supportsColabShutdown(event) };
     }
     const starting = { ...stored, state: "starting" as const, lastSeenAt: Date.now() };
     if (stored.state === "starting" && response?.state !== "failed" && !isColabStartupExpired(starting)) {
@@ -336,9 +364,9 @@ async function isHealthyControlEvent(event: any, sessionId: string): Promise<boo
       data: []
     }, {
       connectAttempts: 2,
-      connectTimeoutMs: 3_000,
+      connectTimeoutMs: 5_000,
       resultAttempts: 2,
-      resultTimeoutMs: 5_000
+      resultTimeoutMs: 15_000
     })) as any;
     return health?.ok === true
       && health?.protocol === 1
@@ -350,8 +378,10 @@ async function isHealthyControlEvent(event: any, sessionId: string): Promise<boo
 }
 
 async function findColabHelperTabs(): Promise<chrome.tabs.Tab[]> {
-  const tabs = await chrome.tabs.query({ url: "https://colab.research.google.com/*" });
-  return tabs.filter((tab) => Boolean(getColabSessionId(tab.url)));
+  const [tabs, stored] = await Promise.all([
+    chrome.tabs.query({ url: "https://colab.research.google.com/*" }), readColabRuntime()
+  ]);
+  return tabs.filter((tab) => Boolean(getColabSessionId(tab.url)) || tab.id === stored?.tabId);
 }
 
 function findPreferredHelperTab(tabs: chrome.tabs.Tab[], stored: ColabRuntimeSnapshot | null): chrome.tabs.Tab | undefined {
@@ -430,12 +460,15 @@ async function syncRuntimeFromEvent(sessionId: string, event: any, senderTabId?:
     if (!Number.isSafeInteger(tabId)) return current;
     const now = Date.now();
     if (event.type === "control") {
+      const controlEvent = parseBridgeEvent(event);
+      if (controlEvent?.type !== "control" || controlEvent.session_id !== sessionId) return current;
       return {
         tabId: tabId!,
         sessionId,
         state: "ready",
         startedAt: current?.startedAt || now,
-        lastSeenAt: now
+        lastSeenAt: now,
+        controlEvent
       };
     }
     if (event.type === "fatal") {

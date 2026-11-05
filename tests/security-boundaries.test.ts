@@ -9,14 +9,27 @@ let listener: any;
 let fetchCalls = 0;
 let storageReads = 0;
 const previousChrome = globalThis.chrome;
+const runtimeStorage: Record<string, any> = {};
+let helperTabs: any[] = [];
+let colabTabResponse: (() => Promise<any>) = async () => null;
 const previousLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
 Object.defineProperty(navigator, "locks", { configurable: true, value: {
   async request(_name: string, _options: unknown, work: () => Promise<void>) { await work(); }
 } });
 globalThis.chrome = {
-  runtime: { id: "test-extension", onMessage: { addListener(fn: any) { listener = fn; } } },
-  tabs: { onRemoved: { addListener() {} }, async get() { return { url: notebookUrl }; } },
-  storage: { local: { get(_keys: unknown, callback: (value: any) => void) { storageReads++; callback({ nlmSheetApiSettings: {
+  runtime: { id: "test-extension", getURL(path: string) { return `chrome-extension://test-extension${path}`; },
+    onMessage: { addListener(fn: any) { listener = fn; } } },
+  tabs: { onRemoved: { addListener() {} }, async get() { return { url: notebookUrl }; },
+    async query() { return helperTabs; },
+    async sendMessage(_tabId: number, _message: unknown, options: any) {
+      assert.equal(options.frameId, 0);
+      return colabTabResponse();
+    } },
+  storage: { session: {
+    async get(key: string) { return { [key]: runtimeStorage[key] }; },
+    async set(values: Record<string, any>) { Object.assign(runtimeStorage, values); },
+    async remove(key: string) { delete runtimeStorage[key]; }
+  }, local: { get(_keys: unknown, callback: (value: any) => void) { storageReads++; callback({ nlmSheetApiSettings: {
     deploymentUrl: "https://script.google.com/macros/s/test/exec", databaseUrl: ""
   } }); } } }
 } as any;
@@ -90,5 +103,123 @@ test("Colab control POST and result GET prohibit redirects and omit browser cred
       assert.equal(init.redirect, "error");
       assert.equal(init.credentials, "omit");
     }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+const sessionId = "nlm-123456789012";
+const controlEvent = { event_id: "control-event-123", type: "control", protocol: 1,
+  session_id: sessionId, base_url: "https://test.trycloudflare.com", token: "x".repeat(48), capabilities: ["shutdown"] };
+function seedRuntime(url = `https://colab.research.google.com/notebooks/empty.ipynb?nlm_session=${sessionId}`) {
+  runtimeStorage.nlmColabRuntime = { tabId: 42, sessionId, state: "ready",
+    startedAt: Date.now() - 600_000, lastSeenAt: Date.now() - 600_000, controlEvent };
+  helperTabs = [{ id: 42, url }];
+}
+function healthyFetch(_url: any, init: RequestInit) {
+  return Promise.resolve(init.method === "POST" ? Response.json({ event_id: "health-event-123" })
+    : new Response(`event: complete\ndata: [${JSON.stringify({ok: true, protocol: 1, sessionId, capabilities: ["shutdown"]})}]\n\n`));
+}
+test("a frozen background Colab tab reuses session storage and verifies the Python backend", { timeout: 5000 }, async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime();
+  colabTabResponse = () => new Promise(() => {});
+  globalThis.fetch = healthyFetch as any;
+  try {
+    const response = await send("findReusableColabRuntime", {}, notebookSender);
+    assert.equal(response.ok, true);
+    assert.deepEqual(response.result, controlEvent);
+    assert.equal(runtimeStorage.nlmColabRuntime.state, "ready");
+  } finally { globalThis.fetch = originalFetch; colabTabResponse = async () => null; }
+});
+test("temporary tunnel failure retains the saved control event for a subsequent retry", async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime();
+  globalThis.fetch = (async () => new Response("unauthorized", {status: 401})) as any;
+  try {
+    const failed = await send("findReusableColabRuntime", {}, notebookSender);
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /已启动.*暂时无法连接/);
+    assert.equal(runtimeStorage.nlmColabRuntime.state, "stale");
+    assert.deepEqual(runtimeStorage.nlmColabRuntime.controlEvent, controlEvent);
+    globalThis.fetch = healthyFetch as any;
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).ok, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+test("saved Colab tab survives URL rewriting but never reuses credentials for a different session", async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime("https://colab.research.google.com/notebooks/empty.ipynb");
+  globalThis.fetch = healthyFetch as any;
+  try {
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).ok, true);
+    colabTabResponse = async () => ({sessionId: "nlm-other123456789", event: null});
+    let fetched = false;
+    globalThis.fetch = (async () => { fetched = true; throw new Error("unexpected fetch"); }) as any;
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).ok, false);
+    assert.equal(fetched, false);
+    helperTabs = [];
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).ok, false);
+  } finally { globalThis.fetch = originalFetch; colabTabResponse = async () => null; }
+});
+test("control events from a validated Colab relay persist in browser session storage", async () => {
+  seedRuntime();
+  delete runtimeStorage.nlmColabRuntime.controlEvent;
+  helperTabs = [];
+  const response = await send("relayColabEvent", { sessionId, targetTabId: null, event: controlEvent },
+    { id: "test-extension", url: "https://colab.research.google.com/notebooks/empty.ipynb", frameId: 0, tab: {id: 42} });
+  assert.equal(response.ok, true);
+  assert.deepEqual(runtimeStorage.nlmColabRuntime.controlEvent, controlEvent);
+});
+test("popup status verifies the saved endpoint even when the Colab page has no response", async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime();
+  globalThis.fetch = healthyFetch as any;
+  try {
+    const result = await send("getColabRuntimeStatus", {},
+      {id: "test-extension", url: "chrome-extension://test-extension/src/scopes/popup/index.html"});
+    assert.equal(result.ok, true);
+    assert.equal(result.result.state, "ready");
+    assert.equal(result.result.canStop, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+test("starting an existing backend does not navigate or restart it on a temporary health failure", async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime();
+  globalThis.fetch = (async () => new Response("unauthorized", {status: 401})) as any;
+  try {
+    const result = await send("startColabRuntime", {},
+      {id: "test-extension", url: "chrome-extension://test-extension/src/scopes/popup/index.html"});
+    assert.equal(result.ok, false);
+    assert.match(result.error, /未重新启动运行时/);
+    assert.deepEqual(runtimeStorage.nlmColabRuntime.controlEvent, controlEvent);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("an open helper tab without a control event reports pending or failed, never not-started", async () => {
+  seedRuntime();
+  delete runtimeStorage.nlmColabRuntime;
+  try {
+    colabTabResponse = async () => ({sessionId, state: "starting"});
+    const pending = await send("findReusableColabRuntime", {}, notebookSender);
+    assert.equal(pending.ok, false);
+    assert.match(pending.error, /页面已打开.*尚未确认就绪/);
+    colabTabResponse = async () => ({sessionId, state: "failed"});
+    const failed = await send("findReusableColabRuntime", {}, notebookSender);
+    assert.match(failed.error, /页面已打开.*启动失败/);
+    helperTabs = [];
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).result, null);
+  } finally { colabTabResponse = async () => null; }
+});
+
+test("a temporary 502 during health checking recovers automatically before accepting work", async () => {
+  const originalFetch = globalThis.fetch;
+  seedRuntime();
+  let posts = 0;
+  globalThis.fetch = ((url: any, init: RequestInit) => {
+    if (init.method === "POST" && ++posts <= 2) return Promise.resolve(new Response("bad gateway", {status: 502}));
+    return healthyFetch(url, init);
+  }) as any;
+  try {
+    assert.equal((await send("findReusableColabRuntime", {}, notebookSender)).ok, true);
+    assert.equal(posts, 3);
+    assert.equal(runtimeStorage.nlmColabRuntime.state, "ready");
   } finally { globalThis.fetch = originalFetch; }
 });

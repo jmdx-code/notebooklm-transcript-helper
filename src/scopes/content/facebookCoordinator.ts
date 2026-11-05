@@ -26,7 +26,12 @@ export class FacebookImportCoordinator {
       if (!url) throw new Error("不支持的视频链接。");
       return { ...t, url };
     });
-    const control = decodeColabControlValue(await extensionClient.findReusableColabRuntime()) as Extract<ColabBridgeEvent, {type:"control"}> | null;
+    let control: Extract<ColabBridgeEvent, {type:"control"}> | null;
+    try {
+      control = decodeColabControlValue(await extensionClient.findReusableColabRuntime()) as typeof control;
+    } catch (error) {
+      throw new ColabNotStartedError(error instanceof Error ? error.message : "Colab 会话检查失败；本批尚未开始。");
+    }
     if (!control) throw new ColabNotStartedError("未启动 Colab 临时后端。请启动后端后直接点击开始 / 继续；本批尚未开始。");
     if (!supportsSocialTasks(tasks.map(t=>t.url), control.capabilities)) throw new ColabNotStartedError("Colab 后端版本不支持 Instagram / TikTok，请重新启动后端；本批尚未开始。");
     const call = async (apiName: "start_batch"|"poll_events"|"provide_upload"|"cancel_batch", data: unknown[]) =>

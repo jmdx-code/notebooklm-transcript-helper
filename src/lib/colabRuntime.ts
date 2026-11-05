@@ -1,3 +1,5 @@
+import type { ColabBridgeEvent } from "./colabProvider";
+
 export const COLAB_START_TIMEOUT_MS = 90_000;
 export const COLAB_RUNTIME_STALE_MS = 45_000;
 
@@ -10,6 +12,7 @@ export type ColabRuntimeSnapshot = {
   startedAt: number;
   lastSeenAt: number;
   error?: string;
+  controlEvent?: Extract<ColabBridgeEvent, { type: "control" }>;
 };
 
 export function isValidColabSessionId(value: unknown): value is string {

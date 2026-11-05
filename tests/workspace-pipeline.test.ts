@@ -71,6 +71,21 @@ function oldDrive() {
 }
 function fb() { return newRow("new", "https://www.facebook.com/reel/123456789012345", "new"); }
 
+test("Start on completed or failed rows preserves actionable final status without calling media APIs", async () => {
+  const completed = {...oldDrive(), translation: "中文", taskDone: true};
+  const done = setup([completed]);
+  await done.p.run(options);
+  assert.match(done.reports.at(-1)!, /全部 1 条记录已处理完成/);
+  assert.deepEqual(done.calls, []);
+  const failed = setup([{...fb(), phase: "failed", error: "download failed"}]);
+  await failed.p.run(options);
+  assert.match(failed.reports.at(-1)!, /1 条失败记录.*重试选中/);
+  assert.deepEqual(failed.calls, []);
+  const empty = setup([newRow()]);
+  await empty.p.run(options);
+  assert.match(empty.reports.at(-1)!, /表格为空/);
+});
+
 test("Drive Facebook Instagram TikTok share the pipeline without misrouting", async () => {
   const rows = [newRow("drive", "https://drive.google.com/file/d/1234567890abc/view", "drive"), fb(),
     newRow("ig", "https://www.instagram.com/reel/abc/", "ig"), newRow("tt", "https://vt.tiktok.com/abc/", "tt")];
@@ -180,6 +195,20 @@ test("failed automatic registration retains source and prevents delete-success",
   try { await p.run(options); } finally { extensionClient.upsertSheet = original; }
   assert.equal(store.row("old").sourceDeleted, false); assert.equal(taskComplete(store.row("old")), false);
   assert.ok(!calls.includes("delete-sources")); assert.equal(p.busy, false);
+});
+test("Colab preflight connection failures leave rows unlocked and unstarted", async () => {
+  const { p, store, reports } = setup([fb()]);
+  delete p.facebook;
+  const lookup = extensionClient.findReusableColabRuntime;
+  extensionClient.findReusableColabRuntime = async () => { throw new Error("Colab 已启动，但控制通道暂时无法连接。"); };
+  try {
+    await p.run(options);
+    assert.equal(store.row("new").phase, "pending");
+    assert.equal(store.row("new").locked, false);
+    assert.equal(store.row("new").error, "");
+    assert.equal(store.row("new").requirements, undefined);
+    assert.ok(reports.some((text) => text.includes("已启动")));
+  } finally { extensionClient.findReusableColabRuntime = lookup; }
 });
 test("missing Colab leaves rows unstarted and normal Start works after backend starts", async () => {
   const { p, store, calls, reports } = setup([fb()]);

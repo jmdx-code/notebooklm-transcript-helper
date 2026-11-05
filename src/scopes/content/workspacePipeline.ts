@@ -1,5 +1,6 @@
 import { newRow, rowComplete, rowIssue, registrationKey, requirementsFor, retryRequirements, needsMedia, shouldContinue, taskComplete, sheetTarget, isUnstartedColabFailure, type RecordRow } from "@/lib/recordWorkspace";
 import { stripSourceSuffix } from "@/lib/aiTranslation";
+import { isEmptyDraft } from "@/lib/recordWorkspace";
 import { isSocialPlatform } from "@/lib/socialMedia";
 import { chunkSheetRegistrationRecords, confirmedSheetOutcomes, isSheetRequestTooLarge, validDatabaseUrl, validDeploymentUrl } from "@/lib/sheetRegistration";
 import { mapConcurrent, formatBytes } from "@/lib/driveImport";
@@ -31,7 +32,7 @@ export class WorkspacePipeline {
   private async api(action, payload = {}, timeout = 1_800_000): Promise<any> {
     this.guard(); return callNotebookPageApi(action, payload, () => undefined, timeout);
   }
-  async execute(work: () => Promise<void>) {
+  async execute(work: () => Promise<void | false>) {
     if (this.busy) return;
     this.busy = true; this.paused = false; this.render();
     let claimed = false;
@@ -41,7 +42,8 @@ export class WorkspacePipeline {
     this.heartbeat = window.setInterval(() => {
       void this.store.command({ type: "heartbeat",runId:this.runId }).catch((error) => { this.paused = true; this.report(error.message, true); });
     }, 25_000);
-    await work(); this.report(this.paused ? "已暂停，记录已保存。点击继续可恢复。" : "处理完成，记录已保存。"); }
+    const outcome = await work();
+    if (outcome !== false) this.report(this.paused ? "已暂停，记录已保存。点击继续可恢复。" : "处理完成，记录已保存。"); }
     catch (error) { this.paused = true; this.report(error.message || String(error), !(error instanceof TranslationPaused)); }
     finally {
       clearInterval(this.heartbeat);
@@ -60,7 +62,15 @@ export class WorkspacePipeline {
         await this.patch(row.rowId, { phase: "pending", error: "", note: "", locked: false, requirements: undefined, taskDone: false });
       }
       const ids = this.store.state.rows.filter((r) => retryIds ? retryIds.includes(r.rowId) : shouldContinue(r)).map((r) => r.rowId);
-      if (!ids.length) { this.report("没有待处理记录；失败或历史记录请勾选后点击重试选中。"); return; }
+      if (!ids.length) {
+        const rows = this.store.state.rows.filter(r => !isEmptyDraft(r));
+        const failed = rows.filter(r => r.error || r.translationError || r.registrationError || r.phase === "failed" || r.translationPhase === "failed").length;
+        this.report(!rows.length ? "表格为空，请先粘贴视频链接后点击开始。"
+          : failed ? `没有可继续的任务：${failed} 条失败记录。请勾选需要重试的行，再点击“重试选中”；开始 / 继续不会自动重试失败记录。`
+          : `全部 ${rows.length} 条记录已处理完成，无需重复开始。可复制结果、登记表格，或添加新链接。`, failed > 0);
+        return false;
+      }
+      this.report(`准备${retryIds ? "重试" : "处理"} ${ids.length} 条记录…`);
       const registrationTargets = new Set<string>();
       for (const id of ids) {
         const row = this.store.row(id);
@@ -103,6 +113,13 @@ export class WorkspacePipeline {
         else if (!this.paused) await mapConcurrent(fresh, 3, async (id) => { if (!this.paused) await this.driveRow(id); });
         await this.finish(batch, options);
         offset = ids.indexOf(batch[batch.length - 1]) + 1;
+      }
+      if (!this.paused) {
+        const rows = ids.map(id => this.store.row(id));
+        const succeeded = rows.filter(r => taskComplete(r)).length;
+        const failed = rows.filter(r => r.error || r.translationError || r.registrationError || r.phase === "failed" || r.translationPhase === "failed").length;
+        this.report(`本次处理结束：成功 ${succeeded} 条，失败 ${failed} 条${failed ? "；请查看单元格备注，勾选失败行后点击“重试选中”。" : "，记录已保存。"}`, failed > 0);
+        return false;
       }
     });
   }

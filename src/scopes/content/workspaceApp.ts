@@ -119,7 +119,9 @@ export class WorkspaceApp {
   report(text:string,error=false){
     if(this.disposed)return;
     this.query("status").textContent=text;
-    const alert=this.query("alert");alert.hidden=!error;alert.textContent=error?text:"";
+    const alert=this.query("alert");alert.hidden=false;alert.textContent=text;
+    alert.dataset.level=error?"error":"info";
+    alert.setAttribute("role",error?"alert":"status");
     this.logs.unshift(`${new Date().toLocaleTimeString()} ${text}`);this.logs.length=Math.min(100,this.logs.length);
     this.query("logs").replaceChildren(...this.logs.map((text)=>{const el=document.createElement("div");el.textContent=text;return el;}));this.render();
   }

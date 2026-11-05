@@ -202,7 +202,7 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
-function parseBridgeEvent(value: unknown): ColabBridgeEvent | null {
+export function parseBridgeEvent(value: unknown): ColabBridgeEvent | null {
   if (!value || typeof value !== "object") return null;
   const event = value as Record<string, unknown>;
   if (typeof event.event_id !== "string" || !event.event_id.trim()) return null;
