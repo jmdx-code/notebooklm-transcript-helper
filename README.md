@@ -2,7 +2,15 @@
 
 这是一个本地加载的 Chrome/Edge 扩展：把公开的 Google Drive 音视频批量加入当前 NotebookLM 笔记本，逐个读取来源转录稿，可选通过 NotebookLM AI 翻译为中文，并把结果登记到你的 Google Sheets 数据库服务。
 
-> 当前版本：`v0.14.3` · 发布后下载并解压 Release 中的 ZIP，在浏览器扩展管理页使用「加载已解压的扩展程序」导入。
+> 当前版本：`v0.15.0` · 发布后下载并解压 Release 中的 ZIP，在浏览器扩展管理页使用「加载已解压的扩展程序」导入。
+
+### v0.15.0
+
+- **Colab 原生回调通道**：移除 Gradio / LocalTunnel / Cloudflared 公网隧道与阻塞式依赖安装，改为 `google.colab.output.register_callback` + `invokeFunction` 浏览器内原生回调通信；后台异步按需安装 `yt-dlp`，优先抽取单声道音频（`m4a`）加速下载与上传。
+- **Colab 页面自动化增强**：新增 MAIN world 页面桥接，直接通过 Monaco API 注入启动脚本，自动处理「仍然运行」确认弹窗，即时识别登录墙、人机校验与会话配额上限，并防后台标签休眠与抑制关闭确认。
+- **新增 Google 翻译支持**：顶部支持切换「Google 翻译 / NotebookLM AI」与目标语言（简体中文 / 繁體中文 / English / 日本語 / 한국어）；后台复用 `translate.google.com` 标签页批量请求（每批最多 20 段），支持长文智能分段重组与人机验证门禁保护，且无需保留 NotebookLM 来源即可直接补译已有原文。
+- **三阶段并发流水线**：升级为「下载（Colab 4 路 / Drive 3 路）↔ 上传（3 路）↔ 批量转录状态感知（4 路并发取稿）↔ Google 翻译（2 路合批）↔ 登记与 4 路并发删源」全链路重叠调度，内置 50 来源上限背压与自动槽位回收、单行失败隔离及暂停即时清理。
+- 161 项 TypeScript 测试、11 项 Python 测试与构建脚本（含 MAIN world 自包含校验）全部通过；已在真实 Microsoft Edge 验证扩展加载、实时 `translate.google.com` 翻译及 Colab 桥接注入。更新后请重新加载扩展、刷新 NotebookLM，并重启 Colab 后端。
 
 ### v0.14.3
 

@@ -21,7 +21,7 @@ export class RecordGrid {
     host.classList.add("nr-grid"); host.setAttribute("role", "grid"); host.setAttribute("aria-label", "视频转录记录表"); host.tabIndex = 0;
     host.innerHTML = '<div class="nr-grid-scroll"><div class="nr-grid-head" role="row"></div><div class="nr-grid-body"></div></div>';
     this.viewport = host.querySelector(".nr-grid-scroll")!; this.head = host.querySelector(".nr-grid-head")!; this.body = host.querySelector(".nr-grid-body")!;
-    this.head.innerHTML = '<label><input type="checkbox" aria-label="全选记录"></label>' + ["ID（可留空）", "视频链接 · Drive / Facebook / IG / TikTok", "原文转录", "中文翻译"].map((name, i) => `<div role="columnheader">${name}<span class="nr-resize" data-resize="${i}" title="拖动调整列宽"></span></div>`).join("");
+    this.head.innerHTML = '<label><input type="checkbox" aria-label="全选记录"></label>' + ["ID（可留空）", "视频链接 · Drive / Facebook / IG / TikTok", "原文转录", "译文结果"].map((name, i) => `<div role="columnheader">${name}<span class="nr-resize" data-resize="${i}" title="拖动调整列宽"></span></div>`).join("");
     this.head.querySelector("input")!.addEventListener("change", (event) => {
       this.selected.clear(); if ((event.target as HTMLInputElement).checked) store.state.rows.forEach((r) => this.selected.add(r.rowId)); this.render();
     });

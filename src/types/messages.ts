@@ -1,3 +1,5 @@
+import type { TranslateProvider } from "@/lib/googleTranslate";
+
 export type PanelLayout = {
   left?: number;
   top?: number;
@@ -7,6 +9,8 @@ export type PanelLayout = {
 
 export type PanelSettings = {
   aiTranslationEnabled: boolean;
+  translateProvider: TranslateProvider;
+  targetLang: string;
   aiTranslationBatchSize: number;
   autoDeleteImported: boolean;
   autoRegisterImported: boolean;
@@ -36,13 +40,42 @@ export type ExtensionResources = {
   extensionOrigin: string;
 };
 
-export type ColabApiName = "health" | "start_batch" | "provide_upload" | "poll_events" | "cancel_batch" | "shutdown";
+export type ColabApiName =
+  | "health"
+  | "start_batch"
+  | "provide_upload"
+  | "poll_events"
+  | "cancel_batch"
+  | "shutdown"
+  | "prepare_download"
+  | "upload_prepared"
+  | "poll_job"
+  | "discard_prepared";
 
 export type ColabApiRequest = {
   baseUrl: string;
   token: string;
   apiName: ColabApiName;
   data: unknown[];
+};
+
+export type GoogleTranslateRequest = {
+  texts: string[];
+  sourceLang?: string;
+  targetLang: string;
+};
+
+export type GoogleTranslateItemResult = {
+  status: "OK" | "FAILED" | "VERIFICATION_REQUIRED";
+  translatedText: string;
+  detectedLang: string;
+  error?: string;
+};
+
+export type GoogleTranslateResponse = {
+  status: "OK" | "PARTIAL" | "FAILED" | "VERIFICATION_REQUIRED";
+  results: GoogleTranslateItemResult[];
+  error?: string;
 };
 
 export type SheetRecord = {

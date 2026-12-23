@@ -87,5 +87,19 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "没有音轨"): scope["_probe_media"](Path("clip.mp4"))
         scope["subprocess"] = types.SimpleNamespace(run=lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout=json.dumps({"streams":[{"codec_type":"audio"},{"codec_type":"video"}]})))
         self.assertEqual(scope["_probe_media"](Path("clip.mp4")), "video/mp4")
+        self.assertEqual(scope["_probe_media"](Path("clip.m4a")), "audio/mp4")
+
+    def test_bridge_script_compiles_without_gradio(self):
+        text = source.read_text(encoding="utf-8")
+        compile(text, "facebook_notebooklm_bridge.py", "exec")
+        self.assertNotIn("import gradio", text)
+        self.assertNotIn("localtunnel", text)
+        self.assertIn("register_callback(\"nlm_rpc\"", text)
+        self.assertIn("native-callback://colab/", text)
+        self.assertIn("streaming-jobs", text)
+        self.assertIn("def prepare_download(", text)
+        self.assertIn("def upload_prepared(", text)
+        self.assertIn("def poll_job(", text)
+        self.assertIn("def discard_prepared(", text)
 
 if __name__ == "__main__": unittest.main()

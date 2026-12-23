@@ -318,6 +318,22 @@ test("media adapter deduplicates download events and never extracts or deletes",
   }finally{extensionClient.findReusableColabRuntime=lookup;extensionClient.callColab=call;}
 });
 
+test("Google Translate translates rows even when NotebookLM source was already deleted", async () => {
+  const row = { ...oldDrive(), sourceDeleted: true, translation: "" };
+  const { p, store, calls } = setup([row]);
+  p.translateGoogle = async (records, lang, _paused, checkpoint) => {
+    calls.push(`google-translate:${lang}:${records.map((r) => r.rowId).join(",")}`);
+    for (const r of records) await checkpoint(r.rowId, "谷歌译文");
+    return new Map(records.map((r) => [r.rowId, "谷歌译文"]));
+  };
+  await p.run({ ...options, translate: true, translateProvider: "google", targetLang: "简体中文" }, ["old"]);
+  assert.ok(!calls.includes("drive:old"));
+  assert.ok(!calls.includes("translate:old"));
+  assert.ok(calls.includes("google-translate:简体中文:old"));
+  assert.equal(store.row("old").translation, "谷歌译文");
+  assert.equal(store.row("old").taskDone, true);
+});
+
 test("storage failure in media adapter is not retried as a network request",async()=>{
   const lookup=extensionClient.findReusableColabRuntime, call=extensionClient.callColab;
   let polls=0;

@@ -1,11 +1,19 @@
 import type { TranscriptRecord } from "@/types/domain";
 import type { FacebookBulkJob } from "@/types/facebookJob";
+import type { TranslateProvider } from "./googleTranslate";
 import { extractDriveFileId } from "./driveImport";
 import { socialMediaLink, isSocialPlatform } from "./socialMedia";
 import { stripSourceSuffix } from "./aiTranslation";
 
 export const MAX_ROWS = 1000;
-export type RowRequirements = { translate: boolean; autoRegister: boolean; databaseUrl: string; autoDelete: boolean };
+export type RowRequirements = {
+  translate: boolean;
+  translateProvider?: TranslateProvider;
+  targetLang?: string;
+  autoRegister: boolean;
+  databaseUrl: string;
+  autoDelete: boolean;
+};
 export type RecordRow = TranscriptRecord & {
   creationUnconfirmed?:boolean;
   translationRequest?: import("./translationTurn").TranslationRequest;
@@ -62,7 +70,13 @@ export function taskComplete(row: RecordRow): boolean {
   return rowComplete(row, req.translate) && !row.registrationError && (!req.autoRegister || Boolean(row.registeredKey && row.registeredTarget === sheetTarget(req.databaseUrl)));
 }
 export function needsMedia(row: RecordRow): boolean {
-  return !row.transcript || Boolean(row.error) || Boolean(requirementsFor(row).translate && !row.translation && (!row.sourceId || row.sourceDeleted));
+  const req = requirementsFor(row);
+  const needsSourceForTranslation =
+    req.translate &&
+    req.translateProvider !== "google" &&
+    !row.translation &&
+    (!row.sourceId || row.sourceDeleted);
+  return !row.transcript || Boolean(row.error) || Boolean(needsSourceForTranslation);
 }
 export function shouldContinue(row: RecordRow): boolean {
   if (isEmptyDraft(row)) return false;
@@ -79,8 +93,14 @@ export function isUnstartedColabFailure(row: RecordRow): boolean {
 }
 export function retryRequirements(row: RecordRow, current: RowRequirements): RowRequirements {
   const previous = requirementsFor(row);
-  return { ...current, translate: previous.translate || current.translate, autoRegister: previous.autoRegister || current.autoRegister,
-    databaseUrl: current.autoRegister ? current.databaseUrl : previous.databaseUrl || current.databaseUrl };
+  return {
+    ...current,
+    translate: previous.translate || current.translate,
+    translateProvider: current.translateProvider ?? previous.translateProvider,
+    targetLang: current.targetLang ?? previous.targetLang,
+    autoRegister: previous.autoRegister || current.autoRegister,
+    databaseUrl: current.autoRegister ? current.databaseUrl : previous.databaseUrl || current.databaseUrl
+  };
 }
 export function rowIssue(row: RecordRow): string {
   if(row.creationUnconfirmed && !row.sourceId)return "上次来源创建结果未确认。请先核对 NotebookLM 来源，不能直接重传以免重复创建。";

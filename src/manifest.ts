@@ -6,16 +6,14 @@ export default defineManifest({
   manifest_version: 3,
   name: "NotebookLM 转录登记",
   version: packageJson.version,
-  description: "批量导入公开 Drive 音视频，提取、翻译与清理 NotebookLM 来源，并登记到 Google 表格后端。",
+  description: "批量导入公开音视频（Colab 原生通道），提取、NotebookLM AI / Google 翻译与清理来源，并登记到 Google 表格后端。",
   permissions: ["storage"],
   host_permissions: [
     ...notebookMatches,
     "https://colab.research.google.com/*",
+    "https://translate.google.com/*",
     "https://drive.usercontent.google.com/*",
     "https://*.googleusercontent.com/outputframe.html*",
-    "https://*.gradio.live/*",
-    "https://*.trycloudflare.com/*",
-    "https://*.loca.lt/*",
     "https://script.google.com/*",
     "https://script.googleusercontent.com/*"
   ],
@@ -37,14 +35,25 @@ export default defineManifest({
     },
     {
       matches: ["https://colab.research.google.com/*"],
+      js: ["src/scopes/injects/colab.entry.ts"],
+      run_at: "document_start",
+      world: "MAIN"
+    },
+    {
+      matches: ["https://colab.research.google.com/*"],
       js: ["src/scopes/content/colab.ts"],
       run_at: "document_end"
     },
     {
-      matches: ["https://*.googleusercontent.com/outputframe.html*"],
-      js: ["src/scopes/content/colabOutput.ts"],
-      run_at: "document_end",
-      all_frames: true
+      matches: ["https://translate.google.com/*"],
+      js: ["src/scopes/injects/googleTranslate.entry.ts"],
+      run_at: "document_start",
+      world: "MAIN"
+    },
+    {
+      matches: ["https://translate.google.com/*"],
+      js: ["src/scopes/content/googleTranslate.ts"],
+      run_at: "document_end"
     }
   ],
   action: {

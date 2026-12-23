@@ -215,10 +215,23 @@ export async function callNotebookApi(
 
     async getSourceSummary() {
       const notebookPayload = await this.getNotebookState();
-      const sources = extractSourceRecords(notebookPayload, this.params.projectId, extractVisibleSourceNames());
+      const visibleNames = extractVisibleSourceNames();
+      const sources = extractSourceRecords(notebookPayload, this.params.projectId, visibleNames);
+      const statuses: Record<string, { ready: boolean; failed: boolean; sourceName: string }> = {};
+      for (const source of sources) {
+        const entry = findSourceEntry(notebookPayload, source.sourceId);
+        const st = entry ? summarizeSourceStatus(entry) : null;
+        const visibleFail = Boolean(findVisibleSourceFailure(source.sourceName));
+        statuses[source.sourceId] = {
+          ready: Boolean(st?.ready && !visibleFail),
+          failed: Boolean(st?.failed || visibleFail),
+          sourceName: source.sourceName
+        };
+      }
       return {
         totalSources: sources.length,
-        sourceIds: sources.map((source) => source.sourceId)
+        sourceIds: sources.map((source) => source.sourceId),
+        statuses
       };
     }
 
@@ -333,25 +346,36 @@ export async function callNotebookApi(
         : allSources;
       const deleted: string[] = [];
       const failed: any[] = [];
+      let completedCount = 0;
+      let nextIndex = 0;
+      const concurrency = Math.min(4, Math.max(1, targets.length));
 
-      for (let index = 0; index < targets.length; index += 1) {
-        const source = targets[index];
-        this.progress(`正在移除 ${index + 1}/${targets.length}：${source.sourceName || source.sourceId}`, {
-          sourceId: source.sourceId,
-          sourceName: source.sourceName,
-          lastRpc: RPC.deleteSource
-        });
-        try {
-          await this.batchexecute(RPC.deleteSource, [[[source.sourceId]], [2]]);
-          deleted.push(source.sourceId);
-        } catch (error) {
-          failed.push({
-            sourceId: source.sourceId,
-            sourceName: source.sourceName,
-            error: error && error.message ? error.message : String(error)
-          });
+      const worker = async () => {
+        while (nextIndex < targets.length) {
+          const index = nextIndex;
+          nextIndex += 1;
+          const source = targets[index];
+          try {
+            await this.batchexecute(RPC.deleteSource, [[[source.sourceId]], [2]]);
+            deleted.push(source.sourceId);
+          } catch (error) {
+            failed.push({
+              sourceId: source.sourceId,
+              sourceName: source.sourceName,
+              error: error && error.message ? error.message : String(error)
+            });
+          } finally {
+            completedCount += 1;
+            this.progress(`正在移除 ${completedCount}/${targets.length}：${source.sourceName || source.sourceId}`, {
+              sourceId: source.sourceId,
+              sourceName: source.sourceName,
+              lastRpc: RPC.deleteSource
+            });
+          }
         }
-      }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
       return {
         requested: targets.length,

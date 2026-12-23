@@ -9,20 +9,37 @@ import { DriveDownloadClient } from "./driveDownloadClient";
 import { FacebookImportCoordinator, ColabNotStartedError } from "./facebookCoordinator";
 import { callNotebookPageApi } from "./notebookClient";
 import { extensionClient } from "./extensionClient";
-import { translateBatch, TranslationPaused } from "./translationService";
+import { translateBatch, translateBatchWithGoogle, TranslationPaused } from "./translationService";
+import { runConcurrentPipeline } from "./concurrentPipeline";
+import { decodeColabControlValue, type ColabBridgeEvent } from "@/lib/colabProvider";
+import { DEFAULT_TARGET_LANG, type TranslateProvider } from "@/lib/googleTranslate";
+import { supportsSocialTasks } from "@/lib/socialMedia";
 import type { TranscriptRecord } from "@/types/domain";
 import type { SheetRecord } from "@/types/messages";
 
-export type PipelineOptions = { translate: boolean; translationBatch: number; batchSize: number; autoDelete: boolean; autoRegister: boolean; databaseUrl: string };
+const originalCoordinatorStart = FacebookImportCoordinator.prototype.start;
+
+export type PipelineOptions = {
+  translate: boolean;
+  translateProvider?: TranslateProvider;
+  targetLang?: string;
+  translationBatch: number;
+  batchSize: number;
+  autoDelete: boolean;
+  autoRegister: boolean;
+  databaseUrl: string;
+};
 export class WorkspacePipeline {
   busy = false; paused = false;
   private drive = new DriveDownloadClient();
   private heartbeat = 0;
   private runId?:string;
+  private pauseWake?: () => void;
   private translate = translateBatch;
+  private translateGoogle = translateBatchWithGoogle;
   constructor(readonly store: WorkspaceClient, readonly panel: HTMLElement,
     readonly report: (message: string, error?: boolean) => void, readonly render: () => void) {}
-  pause() { this.paused = true; this.drive?.pause(); this.report("正在暂停下载；已开始的来源操作确认并保存后停止。"); }
+  pause() { this.paused = true; this.drive?.pause(); this.pauseWake?.(); this.report("正在暂停下载；已开始的来源操作确认并保存后停止。"); }
   private guard() {
     if (location.pathname.replace(/\/$/, "") !== `/notebook/${this.store.notebookId}`) throw new Error("已切换笔记本，任务已暂停；请回到原笔记本继续。");
   }
@@ -86,33 +103,101 @@ export class WorkspacePipeline {
       const summary = await this.api("get-source-summary", {}, 60_000);
       const newCount = ids.filter((id) => { const r = this.store.row(id); return needsMedia(r) && (!r.sourceId || r.sourceDeleted); }).length;
       if (ids.every((id) => !requirementsFor(this.store.row(id)).autoDelete) && newCount > Math.max(0, 50 - summary.totalSources)) throw new Error(`自动移除已关闭，当前只能再导入 ${Math.max(0, 50 - summary.totalSources)} 个来源，请减少输入。`);
-      // Resume persisted transcripts first, so retained sources do not consume new capacity.
-      await this.finish(ids.filter((id) => !needsMedia(this.store.row(id))), options);
-      for (let offset = 0; offset < ids.length && !this.paused;) {
-        this.guard();
-        const todo = ids.slice(offset).filter((id) => needsMedia(this.store.row(id)));
-        if (!todo.length) break;
-        const first = this.store.row(todo[0]);
-        const current = await this.api("get-source-summary", {}, 60_000);
-        let slots = Math.max(0, 50 - current.totalSources);
-        const batch: string[] = [];
-        for (const id of todo) {
-          const row = this.store.row(id);
-          if (batch.length >= options.batchSize || row.provider !== first.provider) break;
-          const needsUpload = !row.sourceId || row.sourceDeleted;
-          if (needsUpload && slots <= 0) break;
-          batch.push(id); if (needsUpload) slots--;
+
+      const canUseConcurrent =
+        this.facebook === WorkspacePipeline.prototype.facebook &&
+        this.driveRow === WorkspacePipeline.prototype.driveRow &&
+        FacebookImportCoordinator.prototype.start === originalCoordinatorStart;
+
+      type ColabControlEvent = Extract<ColabBridgeEvent, { type: "control" }>;
+      let colabControl: ColabControlEvent | null = null;
+      const socialFreshIds = ids.filter((id) => {
+        const r = this.store.row(id);
+        return needsMedia(r) && (!r.sourceId || r.sourceDeleted) && isSocialPlatform(r.provider);
+      });
+
+      if (canUseConcurrent && socialFreshIds.length > 0) {
+        let foundControl: ColabControlEvent | null = null;
+        try {
+          foundControl = decodeColabControlValue(await extensionClient.findReusableColabRuntime()) as ColabControlEvent | null;
+        } catch (error) {
+          await this.revertUnstartedColabRows(socialFreshIds);
+          throw new ColabNotStartedError(error instanceof Error ? error.message : "Colab 会话检查失败；本批尚未开始。");
         }
-        if (!batch.length) throw new Error("NotebookLM 来源名额不足；请处理失败来源或删除来源后继续。");
-        this.report(`正在处理 ${batch.length} 条 ${first.provider} 记录`);
-        const existing = batch.filter((id) => this.store.row(id).sourceId && !this.store.row(id).sourceDeleted);
-        for (const id of existing) { if (this.paused) break; await this.extractRow(id); }
-        const fresh = batch.filter((id) => !existing.includes(id));
-        if (fresh.some((id) => this.store.row(id).provider === "existing")) throw new Error("选中来源已不存在且没有下载链接，请重新添加链接；已有正文仍保留。");
-        if (!this.paused && isSocialPlatform(first.provider) && fresh.length) await this.facebook(fresh);
-        else if (!this.paused) await mapConcurrent(fresh, 3, async (id) => { if (!this.paused) await this.driveRow(id); });
-        await this.finish(batch, options);
-        offset = ids.indexOf(batch[batch.length - 1]) + 1;
+        if (!foundControl) {
+          await this.revertUnstartedColabRows(socialFreshIds);
+          throw new ColabNotStartedError("未启动 Colab 临时后端。请启动后端后直接点击开始 / 继续；本批尚未开始。");
+        }
+        if (!supportsSocialTasks(socialFreshIds.map((id) => this.store.row(id).url), foundControl.capabilities)) {
+          await this.revertUnstartedColabRows(socialFreshIds);
+          throw new ColabNotStartedError("Colab 后端版本不支持 Instagram / TikTok，请重新启动后端；本批尚未开始。");
+        }
+        colabControl = foundControl;
+      }
+
+      const supportsStreamingColab =
+        socialFreshIds.length === 0 ||
+        Boolean(colabControl?.capabilities?.includes("streaming-jobs"));
+
+      if (canUseConcurrent && supportsStreamingColab) {
+        await runConcurrentPipeline({
+          store: this.store,
+          runId: this.runId!,
+          options,
+          ids,
+          initialSourceCount: Number(summary?.totalSources) || 0,
+          colabControl,
+          isPaused: () => this.paused,
+          requestPause: () => { this.paused = true; this.drive?.pause(); },
+          guard: () => this.guard(),
+          patch: (id, patch, automaticId) => this.patch(id, patch, automaticId),
+          extracted: (id, record) => this.extracted(id, record),
+          api: (action, payload, timeout) => this.api(action, payload, timeout),
+          downloadDrive: (url, onProgress) => this.drive.download(url, onProgress),
+          callColab: (apiName, data) =>
+            extensionClient.callColab({ baseUrl: colabControl!.base_url, token: colabControl!.token, apiName, data }),
+          translateGoogle: (rows, lang, paused, checkpoint, hooks) =>
+            this.translateGoogle(rows, lang, paused, checkpoint, hooks),
+          translateNotebook: (rows, paused, checkpoint, hooks) =>
+            this.translate(rows, this.panel, paused, checkpoint, hooks),
+          registerRows: (regIds, url, onlyChanged) => this.registerRows(regIds, url, onlyChanged),
+          report: (message, error) => this.report(message, error),
+          setTransientStatus: (text) => {
+            const status = this.panel?.querySelector?.('[data-role="status"]');
+            if (status && !this.paused) status.textContent = text;
+          },
+          onRegisterWake: (wake) => { this.pauseWake = wake; }
+        });
+        this.pauseWake = undefined;
+      } else {
+        // Legacy batch-by-batch path (used for older Colab runtimes without streaming-jobs or legacy unit test hooks)
+        await this.finish(ids.filter((id) => !needsMedia(this.store.row(id))), options);
+        for (let offset = 0; offset < ids.length && !this.paused;) {
+          this.guard();
+          const todo = ids.slice(offset).filter((id) => needsMedia(this.store.row(id)));
+          if (!todo.length) break;
+          const first = this.store.row(todo[0]);
+          const current = await this.api("get-source-summary", {}, 60_000);
+          let slots = Math.max(0, 50 - current.totalSources);
+          const batch: string[] = [];
+          for (const id of todo) {
+            const row = this.store.row(id);
+            if (batch.length >= options.batchSize || row.provider !== first.provider) break;
+            const needsUpload = !row.sourceId || row.sourceDeleted;
+            if (needsUpload && slots <= 0) break;
+            batch.push(id); if (needsUpload) slots--;
+          }
+          if (!batch.length) throw new Error("NotebookLM 来源名额不足；请处理失败来源或删除来源后继续。");
+          this.report(`正在处理 ${batch.length} 条 ${first.provider} 记录`);
+          const existing = batch.filter((id) => this.store.row(id).sourceId && !this.store.row(id).sourceDeleted);
+          for (const id of existing) { if (this.paused) break; await this.extractRow(id); }
+          const fresh = batch.filter((id) => !existing.includes(id));
+          if (fresh.some((id) => this.store.row(id).provider === "existing")) throw new Error("选中来源已不存在且没有下载链接，请重新添加链接；已有正文仍保留。");
+          if (!this.paused && isSocialPlatform(first.provider) && fresh.length) await this.facebook(fresh);
+          else if (!this.paused) await mapConcurrent(fresh, 3, async (id) => { if (!this.paused) await this.driveRow(id); });
+          await this.finish(batch, options);
+          offset = ids.indexOf(batch[batch.length - 1]) + 1;
+        }
       }
       if (!this.paused) {
         const rows = ids.map(id => this.store.row(id));
@@ -122,6 +207,17 @@ export class WorkspacePipeline {
         return false;
       }
     });
+  }
+  private async revertUnstartedColabRows(ids: string[]) {
+    for (const id of ids) {
+      const row = this.store.row(id);
+      await this.patch(id, {
+        phase: row.transcript ? "done" : "pending",
+        error: "",
+        note: "",
+        requirements: row.locked ? row.requirements : undefined
+      });
+    }
   }
   private async extracted(id: string, record: TranscriptRecord) {
     const expected=this.store.row(id).sourceId;
@@ -223,17 +319,61 @@ export class WorkspacePipeline {
   private async finish(ids: string[], options: PipelineOptions) {
     if (!this.paused) {
       const pending = ids.filter((id) => { const r = this.store.row(id); return requirementsFor(r).translate && r.transcript && !r.error && !r.translation; });
-      for (let start = 0; start < pending.length && !this.paused; start += options.translationBatch) {
-        const batch = pending.slice(start, start + options.translationBatch);
+      const googlePending = pending.filter((id) => (requirementsFor(this.store.row(id)).translateProvider ?? options.translateProvider) === "google");
+      const notebookPending = pending.filter((id) => !googlePending.includes(id));
+
+      if (googlePending.length && !this.paused) {
+        const byLang = new Map<string, string[]>();
+        for (const id of googlePending) {
+          const lang = requirementsFor(this.store.row(id)).targetLang || options.targetLang || DEFAULT_TARGET_LANG;
+          byLang.set(lang, [...(byLang.get(lang) || []), id]);
+        }
+        for (const [lang, langIds] of byLang) {
+          if (this.paused) break;
+          for (const id of langIds) {
+            await this.patch(id, { translationPhase: "working", translationError: "" });
+          }
+          this.report(`正在使用 Google 翻译 ${langIds.length} 条记录（${lang}）…`);
+          try {
+            const result = await this.translateGoogle(
+              langIds.map((id) => this.store.row(id)),
+              lang,
+              () => this.paused,
+              async (id, translation) => { await this.patch(id, { translation, translationPhase: "done", translationError: "" }); },
+              { stage: (text) => this.report(text) }
+            );
+            for (const id of langIds) {
+              await this.patch(id, result.has(id)
+                ? { translation: result.get(id), translationPhase: "done", translationError: "" }
+                : this.paused ? { translationPhase: "pending", translationError: "" }
+                : { translationPhase: "failed", translationError: "Google 翻译未返回完整译文，请重试选中。" });
+            }
+          } catch (error) {
+            for (const id of langIds) {
+              if (!this.store.row(id).translation) {
+                await this.patch(id, error instanceof TranslationPaused
+                  ? { translationPhase: "pending", translationError: "" }
+                  : { translationPhase: "failed", translationError: error instanceof Error ? error.message : String(error) });
+              }
+            }
+            throw error;
+          }
+        }
+      }
+
+      for (let start = 0; start < notebookPending.length && !this.paused; start += options.translationBatch) {
+        const batch = notebookPending.slice(start, start + options.translationBatch);
         for (const id of batch) {
           if (this.store.row(id).sourceDeleted) throw new Error("待翻译来源已被移除，需要重新导入。原文仍保留。");
           await this.patch(id, { translationPhase: "working", translationError: "" });
         }
-        this.report(`正在翻译 ${start + 1}–${start + batch.length}/${pending.length} 条`);
+        const batchLang = requirementsFor(this.store.row(batch[0])).targetLang || options.targetLang || DEFAULT_TARGET_LANG;
+        this.report(`正在使用 NotebookLM AI 翻译 ${start + 1}–${start + batch.length}/${notebookPending.length} 条`);
         try {
           const result = await this.translate(batch.map((id) => this.store.row(id)), this.panel, () => this.paused,
             async (id, translation) => { await this.patch(id, { translation, translationPhase: "done", translationError: "" }); }, {
               stage: (text) => this.report(text),
+              targetLang: batchLang,
               binding: async(row)=>{await this.patch(row.rowId,{sourceName:row.sourceName,sourceOriginalName:row.sourceOriginalName});},
               request: async (ids, request) => { for (const id of ids) await this.patch(id, { translationRequest: request }); }
             });

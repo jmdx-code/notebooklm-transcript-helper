@@ -326,9 +326,20 @@ export function buildColabScratchpadUrl(sessionId: string, language = "zh-CN"): 
   return url.toString();
 }
 
+export function isNativeCallbackControlUrl(value: unknown): boolean {
+  return /^native-callback:\/\/colab\/[A-Za-z0-9_-]{12,100}$/u.test(String(value || "").trim());
+}
+
+export function extractNativeCallbackSessionId(value: unknown): string {
+  const match = /^native-callback:\/\/colab\/([A-Za-z0-9_-]{12,100})$/u.exec(String(value || "").trim());
+  return match ? match[1] : "";
+}
+
 export function normalizeGradioControlUrl(value: unknown): string {
+  const trimmed = String(value || "").trim();
+  if (isNativeCallbackControlUrl(trimmed)) return trimmed;
   try {
-    const url = new URL(String(value || "").trim());
+    const url = new URL(trimmed);
     const trustedHost = /^[a-z0-9-]+\.(?:gradio\.live|trycloudflare\.com|loca\.lt)$/iu.test(url.hostname);
     if (url.protocol !== "https:" || !trustedHost) return "";
     return url.origin;

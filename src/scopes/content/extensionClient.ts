@@ -6,6 +6,8 @@ import { schema, type SchemaType } from "@/schema";
 import type {
   ColabApiRequest,
   ExtensionResources,
+  GoogleTranslateRequest,
+  GoogleTranslateResponse,
   InjectSettings,
   PanelSettings,
   SheetUpsertRequest
@@ -19,12 +21,23 @@ const runtimeChannel = "nlm-transcript-background";
 
 type RuntimeResponse = { ok: true; result: unknown } | { ok: false; error: string };
 
-type BackgroundAction = "loadWorkspace" | "changeWorkspace" | "upsertSheet" | "callColab" | "getColabSessionEvent" | "findReusableColabRuntime" |
-  "loadFacebookJob" | "saveFacebookJob" | "updateFacebookJobProgress" | "updateFacebookJobActiveSources" | "clearFacebookJob";
+type BackgroundAction =
+  | "loadWorkspace"
+  | "changeWorkspace"
+  | "upsertSheet"
+  | "translateGoogle"
+  | "callColab"
+  | "getColabSessionEvent"
+  | "findReusableColabRuntime"
+  | "loadFacebookJob"
+  | "saveFacebookJob"
+  | "updateFacebookJobProgress"
+  | "updateFacebookJobActiveSources"
+  | "clearFacebookJob";
 
-function sendBackground(action: BackgroundAction, payload: unknown): Promise<unknown> {
+function sendBackground(action: BackgroundAction, payload: unknown, timeoutMs = 30_000): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error(`扩展后台请求超时：${action}`)), 30_000);
+    const timer = window.setTimeout(() => reject(new Error(`扩展后台请求超时：${action}`)), timeoutMs);
     chrome.runtime.sendMessage({ channel: runtimeChannel, action, payload }, (response: RuntimeResponse) => {
       clearTimeout(timer);
       const runtimeError = chrome.runtime.lastError;
@@ -67,7 +80,11 @@ export const extensionClient = {
   },
 
   upsertSheet(request: SheetUpsertRequest): Promise<unknown> {
-    return sendBackground("upsertSheet", request);
+    return sendBackground("upsertSheet", request, 60_000);
+  },
+
+  translateGoogle(request: GoogleTranslateRequest): Promise<GoogleTranslateResponse> {
+    return sendBackground("translateGoogle", request, 130_000) as Promise<GoogleTranslateResponse>;
   },
 
   findReusableColabRuntime(): Promise<unknown> {
@@ -75,7 +92,7 @@ export const extensionClient = {
   },
 
   callColab(request: ColabApiRequest): Promise<unknown> {
-    return sendBackground("callColab", request);
+    return sendBackground("callColab", request, 50_000);
   },
 
   loadFacebookJob(notebookId: string): Promise<FacebookBulkJob | null> {

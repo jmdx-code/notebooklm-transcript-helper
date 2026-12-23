@@ -5,6 +5,8 @@ export const panelSettingsSchema: JSONSchemaType<PanelSettings> = {
   type: "object",
   properties: {
     aiTranslationEnabled: { type: "boolean", default: false },
+    translateProvider: { type: "string", enum: ["google", "notebooklm"], default: "google" },
+    targetLang: { type: "string", default: "简体中文" },
     aiTranslationBatchSize: { type: "number", default: 5 },
     autoDeleteImported: { type: "boolean", default: true },
     autoRegisterImported: { type: "boolean", default: false },
@@ -26,7 +28,20 @@ export const panelSettingsSchema: JSONSchemaType<PanelSettings> = {
       }
     }
   },
-  required: ["aiTranslationEnabled", "aiTranslationBatchSize", "autoDeleteImported", "autoRegisterImported", "driveBatchSize", "importMode", "facebookImportOpen", "facebookAutoRegister", "minimized", "layout"],
+  required: [
+    "aiTranslationEnabled",
+    "translateProvider",
+    "targetLang",
+    "aiTranslationBatchSize",
+    "autoDeleteImported",
+    "autoRegisterImported",
+    "driveBatchSize",
+    "importMode",
+    "facebookImportOpen",
+    "facebookAutoRegister",
+    "minimized",
+    "layout"
+  ],
   default: {}
 };
 

@@ -7,7 +7,11 @@ const allowedApis = new Set<ColabApiName>([
   "provide_upload",
   "poll_events",
   "cancel_batch",
-  "shutdown"
+  "shutdown",
+  "prepare_download",
+  "upload_prepared",
+  "poll_job",
+  "discard_prepared"
 ]);
 const CONTROL_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_CHARS = 512_000;

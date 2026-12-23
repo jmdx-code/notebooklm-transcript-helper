@@ -18,4 +18,18 @@ if (!loaderScript.includes("drive-loader-ready")) {
   throw new Error("Drive 下载组件缺少就绪握手，已阻止生成不可用的扩展包。");
 }
 
+const manifestPath = resolve(distDirectory, "manifest.json");
+const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+for (const entry of manifest.content_scripts || []) {
+  if (entry.world === "MAIN") {
+    for (const jsFile of entry.js || []) {
+      if (String(jsFile).includes("-loader-")) {
+        throw new Error(`MAIN world 内容脚本不能使用动态 loader 包装：${jsFile}`);
+      }
+      await access(resolve(distDirectory, jsFile));
+    }
+  }
+}
+
 console.log(`Drive loader verified: ${moduleSource}`);
+console.log("MAIN world content scripts verified: self-contained");

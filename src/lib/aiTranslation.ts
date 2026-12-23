@@ -27,12 +27,16 @@ export function sourceNamesMatch(left: unknown, right: unknown): boolean {
   return Boolean(left && right && normalizeSourceName(left) === normalizeSourceName(right));
 }
 
-export function buildTranslationPrompt(): string {
+export function buildTranslationPrompt(targetLang?: string): string {
+  const cleanLang = String(targetLang || "").trim();
+  const isDefaultSimplified = !cleanLang || cleanLang === "简体中文";
+  const targetDesc = isDefaultSimplified ? "中国大陆通用的简体中文" : cleanLang;
+  const fieldDesc = isDefaultSimplified ? "完整简体中文翻译" : `完整${cleanLang}翻译`;
   return [
-    "请将当前选中的所有来源分别根据转录原文完整翻译成中国大陆通用的简体中文。",
+    `请将当前选中的所有来源分别根据转录原文完整翻译成${targetDesc}。`,
     "输出格式按照合法 JSON 数组，不要解释，不需要深度思考。",
     "格式为：",
-    '[{"source_name":"来源名","zh":"完整简体中文翻译"}]'
+    `[{"source_name":"来源名","zh":"${fieldDesc}"}]`
   ].join("\n");
 }
 

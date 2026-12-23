@@ -209,6 +209,68 @@ test("an open helper tab without a control event reports pending or failed, neve
   } finally { colabTabResponse = async () => null; }
 });
 
+test("translateGoogle rejects non-NotebookLM senders before opening translate tab", async () => {
+  for (const sender of [
+    { ...notebookSender, url: "https://colab.research.google.com/" },
+    { ...notebookSender, url: "https://translate.google.com/" },
+    { ...notebookSender, frameId: 1 },
+    { ...notebookSender, id: "foreign-extension" }
+  ]) {
+    const res = await send("translateGoogle", { texts: ["hello"], targetLang: "简体中文" }, sender);
+    assert.equal(res.ok, false);
+  }
+});
+
+test("native-callback Colab control routes RPCs directly to the Colab tab with frameId 0", async () => {
+  const nativeControl = {
+    event_id: "native-ctrl-1",
+    type: "control",
+    protocol: 1,
+    session_id: sessionId,
+    base_url: `native-callback://colab/${sessionId}`,
+    token: "n".repeat(48),
+    capabilities: ["shutdown", "download:instagram", "download:tiktok", "native-callback"]
+  };
+  runtimeStorage.nlmColabRuntime = {
+    tabId: 42,
+    sessionId,
+    state: "ready",
+    startedAt: Date.now() - 1000,
+    lastSeenAt: Date.now(),
+    controlEvent: nativeControl
+  };
+  helperTabs = [{ id: 42, url: `https://colab.research.google.com/notebooks/empty.ipynb?nlm_session=${sessionId}` }];
+  const originalSendMessage = chrome.tabs.sendMessage;
+  const tabMessages: any[] = [];
+  chrome.tabs.sendMessage = (async (_tabId: number, message: any, opts: any) => {
+    assert.equal(opts.frameId, 0);
+    tabMessages.push(message);
+    if (message.channel === "nlm-colab-runtime-query") {
+      return { sessionId, event: nativeControl, state: "ready", startedAt: Date.now() - 1000 };
+    }
+    if (message.channel === "nlm-colab-rpc-tab" && message.apiName === "health") {
+      return { ok: true, result: { ok: true, protocol: 1, sessionId, capabilities: ["shutdown", "native-callback"] } };
+    }
+    return { ok: true, result: { ok: true } };
+  }) as any;
+  try {
+    const found = await send("findReusableColabRuntime", {}, notebookSender);
+    assert.equal(found.ok, true);
+    assert.equal(found.result.base_url, `native-callback://colab/${sessionId}`);
+    const rpc = await send("callColab", {
+      baseUrl: nativeControl.base_url,
+      token: nativeControl.token,
+      apiName: "health",
+      data: []
+    }, notebookSender);
+    assert.equal(rpc.ok, true);
+    assert.equal(rpc.result.ok, true);
+    assert.ok(tabMessages.some((m) => m.channel === "nlm-colab-rpc-tab" && m.apiName === "health"));
+  } finally {
+    chrome.tabs.sendMessage = originalSendMessage;
+  }
+});
+
 test("a temporary 502 during health checking recovers automatically before accepting work", async () => {
   const originalFetch = globalThis.fetch;
   seedRuntime();

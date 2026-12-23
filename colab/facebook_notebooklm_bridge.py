@@ -1,13 +1,14 @@
-"""Ephemeral Facebook -> NotebookLM media bridge for Google Colab.
+"""Ephemeral social media -> NotebookLM bridge for Google Colab.
 
-The public Gradio endpoint is a token-protected control plane only. Media bytes
-move directly from Colab to the one-time Google upload URL supplied by the
-extension and are never exposed as Gradio files.
+Uses Colab's native output callback (`google.colab.output.register_callback` +
+`google.colab.kernel.invokeFunction`) instead of public tunnels (Gradio /
+LocalTunnel / Cloudflared) for instant startup, browser-internal transport,
+and high stability. Media bytes move directly from Colab to the one-time
+Google upload URL supplied by the extension.
 """
 
 import concurrent.futures
-import hashlib
-import importlib.metadata
+import importlib.util
 import json
 import mimetypes
 import os
@@ -19,54 +20,36 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-GRADIO_VERSION = "6.26.0"
-YT_DLP_VERSION = "2026.8.19"
-LOCALTUNNEL_VERSION = "2.0.2"
-CLOUDFLARED_VERSION = "2026.8.3"
-CLOUDFLARED_SHA256 = "f29324fe934d1e100617484c78deef803c4dc2cd351d645bbde42e96b4fccc5e"
-
-
-def _require_python_package(distribution, requirement):
-    try:
-        if importlib.metadata.version(distribution) == requirement.split("==", 1)[1]:
-            return
-    except importlib.metadata.PackageNotFoundError:
-        pass
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", requirement])
-
-
-_require_python_package("gradio", f"gradio=={GRADIO_VERSION}")
-_require_python_package("yt-dlp", f"yt-dlp[default,curl-cffi]=={YT_DLP_VERSION}")
-_require_python_package("curl-cffi", "curl-cffi==0.16.3")
-_require_python_package("requests", "requests==2.33.0")
-_require_python_package("urllib3", "urllib3==2.8.0")
-_require_python_package("idna", "idna==3.15")
-
-import requests
-import gradio as gr
-from yt_dlp import YoutubeDL
-
 PROTOCOL = 1
-SESSION_ID = str(globals().get("NLM_SESSION_ID") or "").strip()
-TOKEN = secrets.token_urlsafe(48)
+TRANSPORT = "native-callback"
+SESSION_ID = str(globals().get("NLM_SESSION_ID") or os.environ.get("NLM_SESSION_ID") or "").strip()
+TOKEN = str(globals().get("NLM_BRIDGE_TOKEN") or os.environ.get("NLM_BRIDGE_TOKEN") or "").strip() or secrets.token_urlsafe(48)
 ROOT = Path("/content/notebooklm_facebook_bridge") / (SESSION_ID or uuid.uuid4().hex)
 ROOT.mkdir(parents=True, exist_ok=True)
 MAX_TASKS = 30
-MAX_WORKERS = 3
+MAX_WORKERS = 4
 MAX_MEDIA_BYTES = 200 * 1024 * 1024
 UPLOAD_SESSION_TIMEOUT = 15 * 60
 DOWNLOAD_TIMEOUT = 20 * 60
 DOWNLOAD_IDLE_TIMEOUT = 90
 
-# A fresh interpreter isolates blocking network reads and ffmpeg from the server.
+# A fresh interpreter isolates blocking network reads and ffmpeg from the RPC loop.
 # Only small, rate-limited progress messages cross the pipe; media stays on disk.
 DOWNLOAD_WORKER = globals().get("NLM_DOWNLOAD_WORKER")
 if not DOWNLOAD_WORKER:
     DOWNLOAD_WORKER = Path(__file__).with_name("media_download_worker.py").read_text(encoding="utf-8")
+
+_boot_started_monotonic = time.monotonic()
+_ytdlp_ready_event = threading.Event()
+_ytdlp_error = ""
+_ytdlp_init_started = False
+_ytdlp_init_lock = threading.Lock()
 
 _lock = threading.RLock()
 _events = []
@@ -76,8 +59,39 @@ _started_task_ids = ()
 _batch_start_cursor = 0
 _cancelled = threading.Event()
 _upload_sessions = {}
-_tunnel_process = None
 _shutdown_requested = False
+_unassign_error = ""
+
+_download_executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="nlm_dl")
+_upload_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="nlm_up")
+_jobs_lock = threading.RLock()
+_jobs = {}
+_prepared_lock = threading.RLock()
+_prepared_tasks = {}
+
+
+def _ensure_ytdlp_bg():
+    global _ytdlp_error
+    try:
+        if importlib.util.find_spec("yt_dlp") is None and shutil.which("yt-dlp") is None:
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-q", "yt-dlp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+    except Exception as exc:
+        _ytdlp_error = _clean(exc)
+    finally:
+        _ytdlp_ready_event.set()
+
+
+def _start_ytdlp_init_once():
+    global _ytdlp_init_started
+    with _ytdlp_init_lock:
+        if _ytdlp_init_started:
+            return
+        _ytdlp_init_started = True
+        threading.Thread(target=_ensure_ytdlp_bg, daemon=True, name="nlm_ytdlp_init").start()
 
 
 def _clean(value, limit=500):
@@ -92,8 +106,8 @@ def _safe_name(value, fallback):
 
 
 def _authorized(token):
-    if not secrets.compare_digest(str(token or ""), TOKEN):
-        raise gr.Error("Unauthorized control request")
+    if not secrets.compare_digest(str(token or "").strip(), TOKEN):
+        raise PermissionError("UNAUTHORIZED_BRIDGE_TOKEN")
 
 
 def _emit(event_type, **payload):
@@ -162,13 +176,92 @@ def _social_url(value):
 
 
 def _find_media_file(task_dir):
-    ignored = {".part", ".ytdl", ".tmp", ".temp"}
     files = [item for item in task_dir.iterdir() if item.is_file()
-             and item.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".wav"}
+             and item.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".wav", ".aac", ".opus"}
              and not re.search(r"\.f[^.]+\.[^.]+$", item.name)]
     if len(files) > 1:
         raise RuntimeError("一条记录获得多个媒体文件，无法唯一对应；请使用单视频链接")
     return files[0] if files else None
+
+
+def _has_video_stream(path):
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        result = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            streams = json.loads(result.stdout or "{}").get("streams") or []
+            if streams:
+                return any(item.get("codec_type") == "video" for item in streams)
+    return path.suffix.lower() not in {".m4a", ".aac", ".mp3", ".wav", ".ogg", ".opus", ".flac"}
+
+
+def _strip_video_stream(path):
+    """Strip video stream to compact audio-only m4a for much faster NotebookLM upload."""
+    if not _has_video_stream(path):
+        return path
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return path
+    stem = _safe_name(path.stem, "audio")
+    out_copy = path.with_name(f"{stem}.m4a")
+    if out_copy.resolve() == path.resolve():
+        out_copy = path.with_name(f"{stem}_audio.m4a")
+    proc_copy = subprocess.run(
+        [ffmpeg_bin, "-y", "-i", str(path), "-vn", "-c:a", "copy", str(out_copy)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if proc_copy.returncode == 0 and out_copy.is_file() and out_copy.stat().st_size > 0:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return out_copy
+    out_aac = path.with_name(f"{stem}_aac.m4a")
+    proc_aac = subprocess.run(
+        [ffmpeg_bin, "-y", "-i", str(path), "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k", str(out_aac)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if proc_aac.returncode == 0 and out_aac.is_file() and out_aac.stat().st_size > 0:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return out_aac
+    return path
+
+
+def _compact_oversized_audio(path):
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return path
+    compact = path.with_name(f"{_safe_name(path.stem, 'audio')}_48k.m4a")
+    proc = subprocess.run(
+        [ffmpeg_bin, "-y", "-i", str(path), "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k", str(compact)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if proc.returncode == 0 and compact.is_file() and compact.stat().st_size > 0:
+        try:
+            if compact.resolve() != path.resolve():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return compact
+    return path
 
 
 def _probe_media(path):
@@ -185,59 +278,79 @@ def _probe_media(path):
     kinds = {item.get("codec_type") for item in streams}
     if "audio" not in kinds:
         raise RuntimeError("下载结果没有音轨，无法进行语音转录")
+    ext = path.suffix.lower()
+    if ext in (".m4a", ".aac"):
+        return "audio/mp4"
     mime = mimetypes.guess_type(path.name)[0] or ("video/mp4" if "video" in kinds else "audio/mpeg")
     if not re.match(r"^(audio|video)/", mime, flags=re.I):
         mime = "video/mp4" if "video" in kinds else "audio/mpeg"
     return mime
 
 
-def _download(task, task_dir):
-    post_id = _safe_name(task.get("postId"), f"video_{uuid.uuid4().hex[:12]}")
+def _download(task, task_dir, on_progress=None):
+    _start_ytdlp_init_once()
+    if not _ytdlp_ready_event.wait(timeout=90):
+        raise RuntimeError("yt-dlp 初始化超时，请稍后重试")
+    if _ytdlp_error:
+        raise RuntimeError(f"yt-dlp 安装失败：{_ytdlp_error}")
 
+    post_id = _safe_name(task.get("postId"), f"video_{uuid.uuid4().hex[:12]}")
     options = {
         "outtmpl": str(task_dir / f"{post_id}.%(ext)s"),
-        "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
-        "merge_output_format": "mp4",
+        "format": "bestaudio/best[height<=480]/best",
         "noplaylist": True,
+        "nopart": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 1,
-        "fragment_retries": 1,
-        "extractor_retries": 1,
+        "retries": 2,
+        "fragment_retries": 2,
+        "extractor_retries": 2,
         "socket_timeout": 25,
         "skip_unavailable_fragments": False,
-        "concurrent_fragment_downloads": 1,
+        "concurrent_fragment_downloads": 4,
         "max_filesize": MAX_MEDIA_BYTES,
     }
     link = _social_url(task["url"])
     if not link:
         raise RuntimeError("不支持的视频链接")
-    info = _run_download_worker(task, options, link[1])
+    info = _run_download_worker(task, options, link[1], on_progress=on_progress)
     path = _find_media_file(task_dir)
     if not path:
         raise RuntimeError("下载完成但没有找到媒体文件")
+    mime = _probe_media(path)
+    path = _strip_video_stream(path)
+    if path.stat().st_size > MAX_MEDIA_BYTES:
+        path = _compact_oversized_audio(path)
     if not 0 < path.stat().st_size <= MAX_MEDIA_BYTES:
         raise RuntimeError(f"媒体超过 {MAX_MEDIA_BYTES // (1024 * 1024)} MB 上限")
-    if task.get("autoId"):
-        discovered_id = _safe_name((info or {}).get("id"), post_id)
+    discovered_id = _safe_name((info or {}).get("id"), "")
+    if task.get("autoId") and discovered_id:
         named_path = path.with_name(discovered_id + path.suffix)
         if named_path != path:
             path.rename(named_path)
             path = named_path
-    return path, _probe_media(path)
+    mime = _probe_media(path)
+    return path, mime
 
 
-def _run_download_worker(task, options, url):
+def _run_download_worker(task, options, url, on_progress=None):
     import signal
-    process = subprocess.Popen([sys.executable, "-u", "-c", DOWNLOAD_WORKER],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, start_new_session=True)
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", DOWNLOAD_WORKER],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
     output = queue.Queue(maxsize=64)
+
     def read_output():
         for line in process.stdout:
             if line.startswith(("NLM_PROGRESS:", "NLM_RESULT:", "NLM_ERROR:", "NLM_PHASE:")):
                 output.put(line)
         output.put(None)
+
     threading.Thread(target=read_output, daemon=True).start()
     started = last_activity = time.monotonic()
     last_progress = None
@@ -282,8 +395,17 @@ def _run_download_worker(task, options, url):
                 if progress != last_progress:
                     last_activity = now
                     last_progress = progress
-                _emit("task", task_id=task["taskId"], status="downloading",
-                      downloaded_bytes=data["bytes"], total_bytes=data["total"], speed=data["speed"])
+                if on_progress is not None:
+                    on_progress(data)
+                else:
+                    _emit(
+                        "task",
+                        task_id=task["taskId"],
+                        status="downloading",
+                        downloaded_bytes=data["bytes"],
+                        total_bytes=data["total"],
+                        speed=data["speed"],
+                    )
     finally:
         # Kill the process group, including a possible ffmpeg child, before cleanup.
         try:
@@ -291,6 +413,37 @@ def _run_download_worker(task, options, url):
         except ProcessLookupError:
             pass
         process.wait()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+def _upload_file_no_redirect(path, mime_type, upload_url):
+    size = path.stat().st_size
+    data = path.read_bytes()
+    req = urllib.request.Request(
+        upload_url,
+        data=data,
+        method="POST",
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Content-Type": mime_type,
+            "X-Goog-Upload-Command": "upload, finalize",
+            "X-Goog-Upload-Offset": "0",
+            "Content-Length": str(len(data)),
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=180) as resp:
+            status_code = getattr(resp, "status", 200)
+            if not 200 <= status_code < 300:
+                raise RuntimeError(f"Google 上传失败（HTTP {status_code}）")
+            return status_code, size
+    except urllib.error.HTTPError as http_err:
+        raise RuntimeError(f"Google 上传失败（HTTP {http_err.code}）")
 
 
 def _process_task(task):
@@ -328,20 +481,7 @@ def _process_task(task):
 
         source_id = str(upload.get("sourceId") or "")
         _emit("task", task_id=task_id, status="uploading", source_id=source_id)
-        with path.open("rb") as media:
-            response = requests.post(
-                upload["uploadUrl"],
-                data=media,
-                headers={
-                    "Content-Type": mime_type,
-                    "X-Goog-Upload-Command": "upload, finalize",
-                    "X-Goog-Upload-Offset": "0",
-                },
-                timeout=(30, 60 * 60),
-                allow_redirects=False,
-            )
-        if not 200 <= response.status_code < 300:
-            raise RuntimeError(f"Google 上传失败（HTTP {response.status_code}）")
+        _upload_file_no_redirect(path, mime_type, upload["uploadUrl"])
         _emit("task", task_id=task_id, status="uploaded", source_id=source_id, file_name=path.name, mime_type=mime_type, size=size)
         return True
     except Exception as error:
@@ -373,22 +513,27 @@ def start_batch(tasks_json, token):
     global _batch_running, _started_task_ids, _batch_start_cursor
     _authorized(token)
     with _lock:
-        tasks = json.loads(str(tasks_json or "[]"))
+        tasks = tasks_json if isinstance(tasks_json, list) else json.loads(str(tasks_json or "[]"))
         if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_TASKS:
-            raise gr.Error(f"Task count must be between 1 and {MAX_TASKS}")
+            raise ValueError(f"Task count must be between 1 and {MAX_TASKS}")
         clean_tasks = []
         seen = set()
         for item in tasks:
             task_id = str(item.get("taskId") or "")
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task_id) or task_id in seen or not _social_url(item.get("url")):
-                raise gr.Error("Invalid social media task payload")
+                raise ValueError("Invalid social media task payload")
             seen.add(task_id)
-            clean_tasks.append({"taskId": task_id, "postId": _safe_name(item.get("postId"), task_id), "url": item["url"], "autoId": bool(item.get("autoId"))})
+            clean_tasks.append({
+                "taskId": task_id,
+                "postId": _safe_name(item.get("postId"), task_id),
+                "url": item["url"],
+                "autoId": bool(item.get("autoId")),
+            })
         task_ids = tuple(item["taskId"] for item in clean_tasks)
         if _batch_running:
             if task_ids == _started_task_ids:
-                return json.dumps({"ok": True, "accepted": len(task_ids), "duplicate": True, "cursor": _batch_start_cursor}, separators=(",", ":"))
-            return json.dumps({"ok": False, "error": "batch_in_progress"})
+                return {"ok": True, "accepted": len(task_ids), "duplicate": True, "cursor": _batch_start_cursor}
+            return {"ok": False, "error": "batch_in_progress"}
         _cancelled.clear()
         _batch_start_cursor = _sequence
         for item in clean_tasks:
@@ -398,35 +543,209 @@ def start_batch(tasks_json, token):
         _batch_running = True
         _started_task_ids = task_ids
     threading.Thread(target=_run_batch, args=(clean_tasks,), daemon=True).start()
-    return json.dumps({"ok": True, "accepted": len(clean_tasks), "cursor": _batch_start_cursor}, separators=(",", ":"))
+    return {"ok": True, "accepted": len(clean_tasks), "cursor": _batch_start_cursor}
 
 
 def health(token):
     _authorized(token)
-    return json.dumps({
+    with _jobs_lock:
+        active_jobs = sum(1 for item in _jobs.values() if item.get("status") in ("pending", "running"))
+    return {
         "ok": True,
         "protocol": PROTOCOL,
+        "transport": TRANSPORT,
         "sessionId": SESSION_ID,
-        "busy": _batch_running,
-        "capabilities": ["shutdown", "download:instagram", "download:tiktok"],
-    }, separators=(",", ":"))
+        "busy": _batch_running or active_jobs > 0,
+        "activeJobs": active_jobs,
+        "ytdlpReady": bool(_ytdlp_ready_event.is_set() and not _ytdlp_error),
+        "ytdlpError": _ytdlp_error,
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "uptimeS": round(time.monotonic() - _boot_started_monotonic, 3),
+        "capabilities": ["shutdown", "download:instagram", "download:tiktok", "native-callback", "streaming-jobs"],
+    }
+
+
+def _prune_streaming_state():
+    now = time.time()
+    stale_prepared = []
+    with _prepared_lock:
+        for pid, entry in list(_prepared_tasks.items()):
+            if now - float(entry.get("created_at") or 0.0) > 900.0:
+                stale_prepared.append(_prepared_tasks.pop(pid))
+    for entry in stale_prepared:
+        task_dir = entry.get("task_dir")
+        if task_dir:
+            shutil.rmtree(task_dir, ignore_errors=True)
+    with _jobs_lock:
+        for jid, item in list(_jobs.items()):
+            if item.get("status") in ("done", "error") and now - float(item.get("created_at") or 0.0) > 1800.0:
+                _jobs.pop(jid, None)
+
+
+def _run_prepare_download_job(job_id, task):
+    t0 = time.monotonic()
+    with _jobs_lock:
+        _jobs[job_id]["status"] = "running"
+    task_dir = ROOT / f"stream_{_safe_name(task['taskId'], job_id)}_{uuid.uuid4().hex[:8]}"
+    task_dir.mkdir(parents=True, exist_ok=False)
+    keep_dir = False
+    try:
+        def on_prog(data):
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+                if job:
+                    job["progress"] = {
+                        "bytes": int(data.get("bytes") or 0),
+                        "total": int(data.get("total") or 0),
+                        "speed": float(data.get("speed") or 0),
+                    }
+
+        path, mime_type = _download(task, task_dir, on_progress=on_prog)
+        size = path.stat().st_size
+        prepared_id = secrets.token_urlsafe(12)
+        with _prepared_lock:
+            _prepared_tasks[prepared_id] = {
+                "path": path,
+                "task_dir": task_dir,
+                "mime_type": mime_type,
+                "size": size,
+                "file_name": path.name,
+                "created_at": time.time(),
+            }
+        keep_dir = True
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "done"
+            _jobs[job_id]["durationMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+            _jobs[job_id]["result"] = {
+                "preparedId": prepared_id,
+                "fileName": path.name,
+                "mimeType": mime_type,
+                "size": size,
+            }
+    except Exception as exc:
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "error"
+            _jobs[job_id]["error"] = _clean(exc)
+            _jobs[job_id]["durationMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+    finally:
+        if not keep_dir:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+
+def _run_upload_prepared_job(job_id, prepared_id, upload_url, source_id):
+    t0 = time.monotonic()
+    with _jobs_lock:
+        _jobs[job_id]["status"] = "running"
+    entry = None
+    try:
+        if not _is_google_upload_url(upload_url):
+            raise RuntimeError("NotebookLM 上传地址无效")
+        with _prepared_lock:
+            entry = _prepared_tasks.pop(prepared_id, None)
+        if not entry:
+            raise RuntimeError("PREPARED_TASK_NOT_FOUND: 临时媒体文件已过期或已清理")
+        status_code, size = _upload_file_no_redirect(entry["path"], entry["mime_type"], upload_url)
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "done"
+            _jobs[job_id]["durationMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+            _jobs[job_id]["result"] = {
+                "ok": True,
+                "sourceId": source_id,
+                "httpStatus": status_code,
+                "bytes": size,
+                "mimeType": entry["mime_type"],
+            }
+    except Exception as exc:
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "error"
+            _jobs[job_id]["error"] = _clean(exc)
+            _jobs[job_id]["durationMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+    finally:
+        if entry and entry.get("task_dir"):
+            shutil.rmtree(entry["task_dir"], ignore_errors=True)
+
+
+def prepare_download(payload, token):
+    _authorized(token)
+    _prune_streaming_state()
+    _cancelled.clear()
+    task_id = str(payload.get("taskId") or "").strip()
+    url = str(payload.get("url") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task_id) or not _social_url(url):
+        raise ValueError("Invalid social media task payload")
+    clean_task = {
+        "taskId": task_id,
+        "postId": _safe_name(payload.get("postId"), task_id),
+        "url": url,
+        "autoId": bool(payload.get("autoId")),
+    }
+    job_id = secrets.token_urlsafe(10)
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "jobId": job_id,
+            "action": "prepare_download",
+            "status": "pending",
+            "created_at": time.time(),
+        }
+    _download_executor.submit(_run_prepare_download_job, job_id, clean_task)
+    return {"ok": True, "jobId": job_id, "status": "pending"}
+
+
+def upload_prepared(payload, token):
+    _authorized(token)
+    prepared_id = str(payload.get("preparedId") or "").strip()
+    upload_url = str(payload.get("uploadUrl") or "").strip()
+    source_id = str(payload.get("sourceId") or "").strip()
+    if not prepared_id or not upload_url:
+        raise ValueError("Missing preparedId or uploadUrl")
+    job_id = secrets.token_urlsafe(10)
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "jobId": job_id,
+            "action": "upload_prepared",
+            "status": "pending",
+            "created_at": time.time(),
+        }
+    _upload_executor.submit(_run_upload_prepared_job, job_id, prepared_id, upload_url, source_id)
+    return {"ok": True, "jobId": job_id, "status": "pending"}
+
+
+def poll_job(job_id, token):
+    _authorized(token)
+    clean_id = str(job_id or "").strip()
+    with _jobs_lock:
+        job = _jobs.get(clean_id)
+        if not job:
+            return {"ok": False, "error": "JOB_NOT_FOUND"}
+        snap = dict(job)
+    return {"ok": True, **snap}
+
+
+def discard_prepared(prepared_id, token):
+    _authorized(token)
+    clean_id = str(prepared_id or "").strip()
+    with _prepared_lock:
+        entry = _prepared_tasks.pop(clean_id, None)
+    if entry and entry.get("task_dir"):
+        shutil.rmtree(entry["task_dir"], ignore_errors=True)
+    return {"ok": True, "discarded": bool(entry)}
 
 
 def provide_upload(payload_json, token):
     _authorized(token)
-    payload = json.loads(str(payload_json or "{}"))
+    payload = payload_json if isinstance(payload_json, dict) else json.loads(str(payload_json or "{}"))
     task_id = str(payload.get("taskId") or "")
     target = _upload_sessions.get(task_id)
     if target is None:
-        raise gr.Error("Unknown task")
+        raise ValueError("Unknown task")
     if target.full():
-        return json.dumps({"ok": True, "duplicate": True})
+        return {"ok": True, "duplicate": True}
     target.put_nowait({
         "sourceId": str(payload.get("sourceId") or ""),
         "uploadUrl": str(payload.get("uploadUrl") or ""),
         "error": _clean(payload.get("error")),
     })
-    return json.dumps({"ok": True}, separators=(",", ":"))
+    return {"ok": True}
 
 
 def poll_events(after_sequence, token):
@@ -437,20 +756,31 @@ def poll_events(after_sequence, token):
         cursor = 0
     with _lock:
         values = [event for event in _events if int(event.get("sequence") or 0) > cursor]
-    return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return values
 
 
 def cancel_batch(token):
     _authorized(token)
     _cancelled.set()
-    return json.dumps({"ok": True}, separators=(",", ":"))
+    return {"ok": True}
 
 
 def _unassign_runtime():
+    global _unassign_error
+    try:
+        addr = os.environ.get("TBE_RUNTIME_ADDR")
+        if addr:
+            req = urllib.request.Request(f"http://{addr}/unassign", data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+    except Exception as exc:
+        _unassign_error = f"{type(exc).__name__}: {exc}"
     try:
         from google.colab import runtime
         runtime.unassign()
     except Exception as error:
+        if not _unassign_error:
+            _unassign_error = _clean(error)
         print(f"NLM shutdown failed: {_clean(error)}", flush=True)
 
 
@@ -459,144 +789,198 @@ def shutdown(token):
     _authorized(token)
     with _lock:
         if _shutdown_requested:
-            return json.dumps({"ok": True, "accepted": True, "duplicate": True}, separators=(",", ":"))
+            return {"ok": True, "accepted": True, "duplicate": True}
         _shutdown_requested = True
         _cancelled.set()
-    timer = threading.Timer(3.0, _unassign_runtime)
+    timer = threading.Timer(0.25, _unassign_runtime)
     timer.daemon = True
     timer.start()
-    return json.dumps({"ok": True, "accepted": True}, separators=(",", ":"))
+    return {"ok": True, "accepted": True}
 
 
-def _start_localtunnel(local_url):
-    global _tunnel_process
-    port = urlparse(str(local_url)).port
-    if not port:
-        raise RuntimeError("本地控制端口无效")
-    _tunnel_process = subprocess.Popen(
-        ["npx", "--yes", f"localtunnel@{LOCALTUNNEL_VERSION}", "--port", str(port)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    output = queue.Queue()
-
-    def read_output():
-        for line in _tunnel_process.stdout:
-            output.put(line)
-
-    threading.Thread(target=read_output, daemon=True).start()
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        try:
-            line = output.get(timeout=1)
-        except queue.Empty:
-            if _tunnel_process.poll() is not None:
-                break
-            continue
-        match = re.search(r"https://[a-z0-9-]+\.loca\.lt", line, flags=re.I)
-        if match:
-            return match.group(0)
-    raise RuntimeError("LocalTunnel 临时控制通道启动失败")
+def _json_reply(obj):
+    try:
+        from IPython.display import JSON
+        return JSON(obj)
+    except Exception:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-def _start_cloudflare_tunnel(local_url):
-    global _tunnel_process
-    binary = Path("/content/cloudflared")
-    binary_valid = binary.exists() and hashlib.sha256(binary.read_bytes()).hexdigest() == CLOUDFLARED_SHA256
-    if not binary_valid:
-        binary.unlink(missing_ok=True)
-        response = requests.get(
-            f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/cloudflared-linux-amd64",
-            timeout=(20, 120),
-        )
-        response.raise_for_status()
-        payload = response.content
-        digest = hashlib.sha256(payload).hexdigest()
-        if digest != CLOUDFLARED_SHA256:
-            raise RuntimeError("cloudflared 下载校验失败")
-        binary.write_bytes(payload)
-        binary.chmod(0o755)
-    _tunnel_process = subprocess.Popen(
-        [str(binary), "tunnel", "--url", str(local_url), "--no-autoupdate"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    output = queue.Queue()
+def nlm_rpc(token="", op="", payload_json="{}"):
+    try:
+        _authorized(token)
+        raw_payload = json.loads(payload_json or "{}")
+        payload = raw_payload if isinstance(raw_payload, dict) else {}
+        op_name = str(op or "").strip()
 
-    def read_output():
-        for line in _tunnel_process.stdout:
-            output.put(line)
-
-    threading.Thread(target=read_output, daemon=True).start()
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        try:
-            line = output.get(timeout=1)
-        except queue.Empty:
-            if _tunnel_process.poll() is not None:
-                break
-            continue
-        match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line, flags=re.I)
-        if match:
-            return match.group(0)
-    raise RuntimeError("Cloudflare 临时控制通道启动失败")
+        if op_name == "health":
+            return _json_reply(health(token))
+        if op_name == "prepare_download":
+            return _json_reply(prepare_download(payload, token))
+        if op_name == "upload_prepared":
+            return _json_reply(upload_prepared(payload, token))
+        if op_name == "poll_job":
+            return _json_reply(poll_job(payload.get("jobId", ""), token))
+        if op_name == "discard_prepared":
+            return _json_reply(discard_prepared(payload.get("preparedId", ""), token))
+        if op_name == "start_batch":
+            tasks_arg = payload.get("tasks") if "tasks" in payload else payload.get("tasksJson", "[]")
+            return _json_reply(start_batch(tasks_arg, token))
+        if op_name == "provide_upload":
+            upload_arg = payload.get("upload") if "upload" in payload else payload
+            return _json_reply(provide_upload(upload_arg, token))
+        if op_name == "poll_events":
+            cursor = payload.get("cursor", 0)
+            return _json_reply({"ok": True, "events": poll_events(cursor, token)})
+        if op_name == "cancel_batch":
+            return _json_reply(cancel_batch(token))
+        if op_name == "shutdown":
+            return _json_reply(shutdown(token))
+        raise ValueError(f"UNKNOWN_OP: {op_name}")
+    except Exception as exc:
+        return _json_reply({"ok": False, "error": _clean(exc)})
 
 
-with gr.Blocks(title="NotebookLM Facebook bridge") as app:
-    gr.Markdown("### NotebookLM 临时媒体桥\n此页面仅为当前扩展任务提供控制通道。请保持标签页与运行时开启。")
-    tasks_input = gr.Textbox(visible=False)
-    upload_input = gr.Textbox(visible=False)
-    cursor_input = gr.Number(visible=False)
-    token_input = gr.Textbox(visible=False)
-    result_output = gr.Textbox(visible=False)
-    start_button = gr.Button(visible=False)
-    health_button = gr.Button(visible=False)
-    upload_button = gr.Button(visible=False)
-    poll_button = gr.Button(visible=False)
-    cancel_button = gr.Button(visible=False)
-    shutdown_button = gr.Button(visible=False)
-    start_button.click(start_batch, [tasks_input, token_input], result_output, api_name="start_batch")
-    health_button.click(health, [token_input], result_output, api_name="health")
-    upload_button.click(provide_upload, [upload_input, token_input], result_output, api_name="provide_upload")
-    poll_button.click(poll_events, [cursor_input, token_input], result_output, api_name="poll_events")
-    cancel_button.click(cancel_batch, [token_input], result_output, api_name="cancel_batch")
-    shutdown_button.click(shutdown, [token_input], result_output, api_name="shutdown")
+def _emit_fatal(error_text):
+    err_str = _clean(error_text or "COLAB_UNKNOWN_ERROR")
+    fatal_event = {
+        "event_id": uuid.uuid4().hex,
+        "type": "fatal",
+        "code": "BRIDGE_BOOT_ERROR",
+        "message": err_str,
+    }
+    print("NLM_BRIDGE:" + json.dumps(fatal_event, ensure_ascii=False, separators=(",", ":")), flush=True)
+    try:
+        from IPython.display import Javascript, display
+        msg = json.dumps({
+            "channel": "nlm-colab-rpc",
+            "type": "fatal",
+            "sessionId": SESSION_ID,
+            "bridgeToken": TOKEN,
+            "error": err_str,
+        }, ensure_ascii=True, separators=(",", ":"))
+        display(Javascript(
+            "try{var _t=(window.location.ancestorOrigins&&window.location.ancestorOrigins[0])||'https://colab.research.google.com';"
+            f"window.parent&&window.parent.postMessage({msg},_t);"
+            f"if(window.top&&window.top!==window.parent)window.top.postMessage({msg},_t);}}catch(e){{}}"
+        ))
+    except Exception:
+        pass
 
-_, local_url, _ = app.queue(default_concurrency_limit=8, max_size=64).launch(
-    share=False,
-    prevent_thread_lock=True,
-    quiet=True,
-    show_error=False,
-    inline=False,
-    footer_links=[],
-)
-try:
-    share_url = _start_localtunnel(local_url)
-except Exception:
-    share_url = _start_cloudflare_tunnel(local_url)
 
-control_event = {
-    "event_id": uuid.uuid4().hex,
-    "type": "control",
-    "protocol": PROTOCOL,
-    "session_id": SESSION_ID,
-    "base_url": share_url,
-    "token": TOKEN,
-    "capabilities": ["shutdown", "download:instagram", "download:tiktok"],
-}
-print("NLM_BRIDGE:" + json.dumps(control_event, ensure_ascii=False, separators=(",", ":")), flush=True)
-try:
-    from IPython.display import Javascript, display
-    browser_message = json.dumps(
-        {"channel": "nlm-colab-output", "event": control_event},
-        ensure_ascii=True,
-        separators=(",", ":"),
-    )
-    display(Javascript(f"window.parent.postMessage({browser_message}, 'https://colab.research.google.com');"))
-except Exception:
-    # The printed bridge record remains as a compatibility fallback.
-    pass
+def main():
+    from google.colab import output
+    from IPython.display import HTML, display
+
+    _start_ytdlp_init_once()
+    output.register_callback("nlm_rpc", nlm_rpc)
+
+    base_url = f"native-callback://colab/{SESSION_ID}"
+    capabilities = ["shutdown", "download:instagram", "download:tiktok", "native-callback", "streaming-jobs"]
+    control_event = {
+        "event_id": uuid.uuid4().hex,
+        "type": "control",
+        "protocol": PROTOCOL,
+        "session_id": SESSION_ID,
+        "base_url": base_url,
+        "token": TOKEN,
+        "capabilities": capabilities,
+    }
+
+    bridge_html = f"""
+<div id="nlm-colab-rpc-status" style="font:12px monospace;padding:8px 10px;border:1px solid #4338ca;border-radius:6px;background:#eef2ff;color:#1e1b4b;">
+  NotebookLM Colab 原生回调通道已就绪 (session={SESSION_ID})
+</div>
+<script>
+(() => {{
+  const SESSION_ID = {json.dumps(SESSION_ID)};
+  const BRIDGE_TOKEN = {json.dumps(TOKEN)};
+  const CHANNEL = "nlm-colab-rpc";
+  const CONTROL_EVENT = {json.dumps(control_event, ensure_ascii=True, separators=(",", ":"))};
+
+  function postToHost(msg) {{
+    const targetOrigin = (window.location.ancestorOrigins && window.location.ancestorOrigins[0]) || "https://colab.research.google.com";
+    try {{
+      if (window.parent) window.parent.postMessage(msg, targetOrigin);
+    }} catch (e) {{
+      try {{ if (window.parent) window.parent.postMessage(msg, "*"); }} catch (_) {{}}
+    }}
+    try {{
+      if (window.top && window.top !== window.parent) window.top.postMessage(msg, targetOrigin);
+    }} catch (_) {{}}
+  }}
+
+  function parseInvokeResponse(res) {{
+    if (!res || !res.data) return {{ ok: false, error: "EMPTY_INVOKE_RESULT" }};
+    if (res.data["application/json"] !== undefined) {{
+      return res.data["application/json"];
+    }}
+    const txt = res.data["text/plain"];
+    if (typeof txt === "string") {{
+      const trimmed = txt.trim().replace(/^'+|'+$/g, "");
+      try {{ return JSON.parse(trimmed); }} catch (_) {{ return {{ ok: true, raw: txt }}; }}
+    }}
+    return {{ ok: true, data: res.data }};
+  }}
+
+  window.addEventListener("message", async (ev) => {{
+    const d = ev.data;
+    if (!d || d.channel !== CHANNEL || d.type !== "rpc") return;
+    if (d.sessionId !== SESSION_ID || d.bridgeToken !== BRIDGE_TOKEN) return;
+    const replyTarget = (ev.origin && ev.origin !== "null") ? ev.origin : "*";
+    const t0 = performance.now();
+    try {{
+      const invokeFn = window.google && window.google.colab && window.google.colab.kernel && window.google.colab.kernel.invokeFunction;
+      if (typeof invokeFn !== "function") {{
+        throw new Error("COLAB_KERNEL_INVOKE_MISSING");
+      }}
+      const res = await invokeFn(d.fnName, Array.isArray(d.args) ? d.args : [], {{}});
+      const parsed = parseInvokeResponse(res);
+      ev.source && ev.source.postMessage({{
+        channel: CHANNEL,
+        type: "rpc_result",
+        requestId: d.requestId,
+        sessionId: SESSION_ID,
+        bridgeToken: BRIDGE_TOKEN,
+        ok: true,
+        result: parsed,
+        iframeElapsedMs: Math.round((performance.now() - t0) * 100) / 100
+      }}, replyTarget);
+    }} catch (err) {{
+      ev.source && ev.source.postMessage({{
+        channel: CHANNEL,
+        type: "rpc_result",
+        requestId: d.requestId,
+        sessionId: SESSION_ID,
+        bridgeToken: BRIDGE_TOKEN,
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+        iframeElapsedMs: Math.round((performance.now() - t0) * 100) / 100
+      }}, replyTarget);
+    }}
+  }});
+
+  const hasInvoke = !!(window.google && window.google.colab && window.google.colab.kernel && window.google.colab.kernel.invokeFunction);
+  postToHost({{
+    channel: CHANNEL,
+    type: "ready",
+    sessionId: SESSION_ID,
+    bridgeToken: BRIDGE_TOKEN,
+    frameOrigin: window.location.origin,
+    hasKernelInvoke: hasInvoke,
+    controlEvent: CONTROL_EVENT,
+    readyAtMs: Date.now()
+  }});
+}})();
+</script>
+"""
+    display(HTML(bridge_html))
+    print("NLM_BRIDGE:" + json.dumps(control_event, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        _emit_fatal(str(exc))
+        raise

@@ -27,6 +27,7 @@ async function storageTests() {
 try {
   await storageTests();
   const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  history.replaceState({}, "", `/notebook/${id}`);
   let saved = await loadWorkspace(id);
   if (!localStorage.getItem("workspace-fixture-initialized")) {
     const rows = Array.from({ length: 1000 }, (_, i) => {
@@ -38,7 +39,7 @@ try {
     });
     await changeWorkspace(id, saved.revision, { type: "add", rows }, 1); localStorage.setItem("workspace-fixture-initialized", "1");
   }
-  let panel: PanelSettings = { aiTranslationEnabled:true, aiTranslationBatchSize:5, autoDeleteImported:true, autoRegisterImported:false, driveBatchSize:10, importMode:"drive",facebookImportOpen:false,facebookAutoRegister:false,minimized:false,layout:{width:1100,height:760,left:24,top:24} };
+  let panel: PanelSettings = { aiTranslationEnabled:true, translateProvider:"google", targetLang:"简体中文", aiTranslationBatchSize:5, autoDeleteImported:true, autoRegisterImported:false, driveBatchSize:10, importMode:"drive",facebookImportOpen:false,facebookAutoRegister:false,minimized:false,layout:{width:1100,height:760,left:24,top:24} };
   Object.assign(extensionClient, {
     getSettings: async () => ({ panel, databaseUrl:"",deploymentConfigured:false,deploymentUrl:"" }),
     savePanelSettings: async (value: PanelSettings) => {panel=value;}, saveDatabaseUrl: async () => undefined,

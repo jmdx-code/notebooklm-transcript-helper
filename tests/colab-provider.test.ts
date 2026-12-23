@@ -206,6 +206,31 @@ test("Gradio SSE and nested JSON outputs decode into task events", () => {
   assert.equal(parseColabControlEvents(values[0])[0].type, "task");
 });
 
+test("control events accept native-callback transport and reject invalid session ids", () => {
+  const valid = `${colabBridgePrefix}${JSON.stringify({
+    event_id: "control-native-1",
+    type: "control",
+    protocol: 1,
+    session_id: "nlm-123456789012",
+    base_url: "native-callback://colab/nlm-123456789012",
+    token: "z".repeat(48),
+    capabilities: ["shutdown", "native-callback"]
+  })}`;
+  const invalid = `${colabBridgePrefix}${JSON.stringify({
+    event_id: "control-native-2",
+    type: "control",
+    protocol: 1,
+    session_id: "nlm-123456789012",
+    base_url: "native-callback://colab/bad",
+    token: "z".repeat(48)
+  })}`;
+  const events = parseColabBridgeOutput(`${valid}\n${invalid}`);
+  assert.equal(events.length, 1);
+  if (events[0].type === "control") {
+    assert.equal(events[0].base_url, "native-callback://colab/nlm-123456789012");
+  }
+});
+
 test("classifyColabFailure maps actionable browser and runtime errors", () => {
   assert.equal(classifyColabFailure("浏览器不允许使用第三方 Cookie"), "third_party_cookies");
   assert.equal(classifyColabFailure("Runtime usage limit / quota reached"), "runtime_quota");

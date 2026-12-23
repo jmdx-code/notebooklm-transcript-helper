@@ -66,11 +66,24 @@ test("Colab bootstrap is split into bounded lines and ends with an integrity mar
   assert.match(bootstrap.code, /gzip\.decompress/);
 });
 
-test("Colab bridge exposes a token-protected delayed runtime shutdown", () => {
+test("Colab bridge exposes a token-protected native callback RPC and delayed runtime shutdown", () => {
   const source = readFileSync(new URL("../colab/facebook_notebooklm_bridge.py", import.meta.url), "utf8");
   assert.match(source, /def shutdown\(token\):/u);
   assert.match(source, /def shutdown\(token\):[\s\S]*?_authorized\(token\)/u);
-  assert.match(source, /threading\.Timer\(3\.0, _unassign_runtime\)/u);
+  assert.match(source, /threading\.Timer\(0\.25, _unassign_runtime\)/u);
   assert.match(source, /runtime\.unassign\(\)/u);
-  assert.match(source, /api_name="shutdown"/u);
+  assert.match(source, /output\.register_callback\("nlm_rpc", nlm_rpc\)/u);
+  assert.match(source, /if op_name == "shutdown":/u);
+});
+
+test("Colab bootstrap includes bridgeToken when provided", () => {
+  const bootstrap = buildColabBootstrapSource({
+    sessionId: "nlm-123456789012",
+    bridgeToken: "tok_abcdef1234567890abcdef1234567890",
+    encodedPayload: "QUFB",
+    payloadSha256: "0123456789abcdef".repeat(4),
+    compressed: false
+  });
+  assert.match(bootstrap.code, /NLM_BRIDGE_TOKEN="tok_abcdef1234567890abcdef1234567890"/u);
+  assert.match(bootstrap.code, /"NLM_BRIDGE_TOKEN":NLM_BRIDGE_TOKEN/u);
 });
