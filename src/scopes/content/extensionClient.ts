@@ -8,6 +8,8 @@ import type {
   ExtensionResources,
   GoogleTranslateRequest,
   GoogleTranslateResponse,
+  GyazoUploadRequest,
+  GyazoUploadResponse,
   InjectSettings,
   PanelSettings,
   SheetUpsertRequest
@@ -26,6 +28,7 @@ type BackgroundAction =
   | "changeWorkspace"
   | "upsertSheet"
   | "translateGoogle"
+  | "uploadGyazo"
   | "callColab"
   | "getColabSessionEvent"
   | "findReusableColabRuntime"
@@ -64,7 +67,9 @@ export const extensionClient = {
       panel,
       databaseUrl: sheet.databaseUrl,
       deploymentConfigured: Boolean(sheet.deploymentUrl),
-      deploymentUrl: sheet.deploymentUrl
+      deploymentUrl: sheet.deploymentUrl,
+      gyazoConfigured: Boolean(sheet.gyazoToken.trim()),
+      gyazoToken: sheet.gyazoToken
     };
   },
 
@@ -79,12 +84,23 @@ export const extensionClient = {
     }), { autoFillDefault: true });
   },
 
+  async saveGyazoToken(gyazoToken: string): Promise<void> {
+    await storage.updateBucket(sheetSettingsStorageKey, (settings) => ({
+      ...settings,
+      gyazoToken
+    }), { autoFillDefault: true });
+  },
+
   upsertSheet(request: SheetUpsertRequest): Promise<unknown> {
     return sendBackground("upsertSheet", request, 60_000);
   },
 
   translateGoogle(request: GoogleTranslateRequest): Promise<GoogleTranslateResponse> {
     return sendBackground("translateGoogle", request, 130_000) as Promise<GoogleTranslateResponse>;
+  },
+
+  uploadGyazo(request: GyazoUploadRequest): Promise<GyazoUploadResponse> {
+    return sendBackground("uploadGyazo", request, 60_000) as Promise<GyazoUploadResponse>;
   },
 
   findReusableColabRuntime(): Promise<unknown> {

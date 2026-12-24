@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { callColabControl } from "../src/scopes/background/colabService";
+import { uploadImageToGyazo } from "../src/scopes/background/gyazoService";
 
 const notebookId = "06e086f5-8249-4ec2-945c-b710620cdbc8";
 const notebookUrl = `https://notebooklm.google.com/notebook/${notebookId}`;
@@ -30,7 +31,7 @@ globalThis.chrome = {
     async set(values: Record<string, any>) { Object.assign(runtimeStorage, values); },
     async remove(key: string) { delete runtimeStorage[key]; }
   }, local: { get(_keys: unknown, callback: (value: any) => void) { storageReads++; callback({ nlmSheetApiSettings: {
-    deploymentUrl: "https://script.google.com/macros/s/test/exec", databaseUrl: ""
+    deploymentUrl: "https://script.google.com/macros/s/test/exec", databaseUrl: "", gyazoToken: "secret-gyazo-token-123456"
   } }); } } }
 } as any;
 // The package only publishes a bundler `module` entry. Resolve that same entry
@@ -284,4 +285,70 @@ test("a temporary 502 during health checking recovers automatically before accep
     assert.equal(posts, 3);
     assert.equal(runtimeStorage.nlmColabRuntime.state, "ready");
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test("uploadGyazo rejects non-NotebookLM senders and never exposes tokens in error messages", async () => {
+  const originalFetch = globalThis.fetch;
+  fetchCalls = storageReads = 0;
+  let capturedInit: RequestInit | undefined;
+  globalThis.fetch = (async (_url: any, init: RequestInit) => {
+    fetchCalls++;
+    capturedInit = init;
+    return Response.json({ url: "https://i.gyazo.com/0123456789abcdef0123456789abcdef.jpg" });
+  }) as any;
+  const sampleDataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+  try {
+    for (const sender of [
+      { ...notebookSender, url: "https://colab.research.google.com/" },
+      { ...notebookSender, url: "https://frame.googleusercontent.com/outputframe.html" },
+      { ...notebookSender, frameId: 1 },
+      { ...notebookSender, id: "foreign-extension" }
+    ]) {
+      assert.equal((await send("uploadGyazo", { dataUrl: sampleDataUrl, filename: "test.jpg" }, sender)).ok, false);
+    }
+    assert.equal(storageReads, 0);
+    assert.equal(fetchCalls, 0);
+
+    const okRes = await send("uploadGyazo", { dataUrl: sampleDataUrl, filename: "clip.jpg" }, notebookSender);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.result.url, "https://i.gyazo.com/0123456789abcdef0123456789abcdef.jpg");
+    assert.equal(capturedInit?.credentials, "omit");
+    assert.equal(capturedInit?.redirect, "error");
+
+    // Multi-token failover & token masking
+    let attempt = 0;
+    const failoverRes = await uploadImageToGyazo(
+      { dataUrl: sampleDataUrl, filename: "clip.jpg" },
+      "bad-token-aaaaaa, good-token-bbbbbb",
+      (async () => {
+        attempt += 1;
+        if (attempt === 1) return new Response("denied bad-token-aaaaaa", { status: 401 });
+        return Response.json({ url: "https://i.gyazo.com/fedcba9876543210fedcba9876543210.jpg" });
+      }) as any
+    );
+    assert.equal(attempt, 2);
+    assert.equal(failoverRes.url, "https://i.gyazo.com/fedcba9876543210fedcba9876543210.jpg");
+
+    await assert.rejects(
+      () =>
+        uploadImageToGyazo(
+          { dataUrl: sampleDataUrl },
+          "super-secret-token-xyz",
+          (async () => new Response("rejected super-secret-token-xyz", { status: 500 })) as any
+        ),
+      (err: any) => !String(err?.message || "").includes("super-secret-token-xyz")
+    );
+
+    await assert.rejects(
+      () =>
+        uploadImageToGyazo(
+          { dataUrl: sampleDataUrl },
+          "valid-token-123456",
+          (async () => Response.json({ url: "https://evil.example.com/fake.jpg" })) as any
+        ),
+      /非官方域名/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

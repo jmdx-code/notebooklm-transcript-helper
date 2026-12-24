@@ -151,7 +151,7 @@ async function startNativeBootstrap(): Promise<void> {
             session_id: sessionId,
             base_url: `native-callback://colab/${sessionId}`,
             token: bridgeToken,
-            capabilities: ["shutdown", "download:instagram", "download:tiktok", "native-callback", "streaming-jobs"]
+            capabilities: ["shutdown", "download:instagram", "download:tiktok", "native-callback", "streaming-jobs", "extract-frames"]
           };
 
     lastControlEvent = controlEvent;
@@ -234,7 +234,13 @@ function buildRpcPayload(apiName: string, data: unknown[]): Record<string, unkno
   if (apiName === "poll_events") {
     return { cursor: Number(data[0]) || 0 };
   }
-  if (apiName === "prepare_download" || apiName === "upload_prepared" || apiName === "poll_job" || apiName === "discard_prepared") {
+  if (
+    apiName === "prepare_download" ||
+    apiName === "extract_video_frames" ||
+    apiName === "upload_prepared" ||
+    apiName === "poll_job" ||
+    apiName === "discard_prepared"
+  ) {
     const raw = data[0];
     if (typeof raw === "string") {
       try {

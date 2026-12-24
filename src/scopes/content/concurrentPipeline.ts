@@ -1,16 +1,18 @@
 import { stripSourceSuffix } from "@/lib/aiTranslation";
 import { decodeColabControlValue, type ColabBridgeEvent } from "@/lib/colabProvider";
+import { extractDriveFileId } from "@/lib/driveImport";
 import { DEFAULT_TARGET_LANG, GOOGLE_TRANSLATE_CHUNK_CHARS, splitTextForGoogleTranslate } from "@/lib/googleTranslate";
 import { needsMedia, requirementsFor, rowComplete, taskComplete, type RecordRow } from "@/lib/recordWorkspace";
 import { isSocialPlatform, socialMediaLink } from "@/lib/socialMedia";
 import type { TranscriptRecord } from "@/types/domain";
-import type { ColabApiName } from "@/types/messages";
+import type { ColabApiName, GyazoUploadRequest, GyazoUploadResponse } from "@/types/messages";
 import { TranslationPaused } from "./translationService";
 import type { WorkspaceClient } from "./workspaceClient";
 import type { PipelineOptions } from "./workspacePipeline";
 
 const MAX_COLAB_DOWNLOADS = 4;
 const MAX_DRIVE_DOWNLOADS = 3;
+const MAX_FRAME_ONLY_WORKERS = 2;
 const MAX_UPLOADS = 3;
 const MAX_DOWNLOAD_BUFFER = 8;
 const MAX_TRANSCRIPT_FETCHES = 4;
@@ -43,6 +45,7 @@ export type ConcurrentPipelineContext = {
   api: (action: string, payload?: Record<string, any>, timeout?: number) => Promise<any>;
   downloadDrive: (url: string, onProgress: (bytes: number) => void) => Promise<File>;
   callColab: (apiName: ColabApiName, data: unknown[]) => Promise<any>;
+  uploadGyazo?: (request: GyazoUploadRequest) => Promise<GyazoUploadResponse>;
   translateGoogle: (
     rows: RecordRow[],
     lang: string,
@@ -108,21 +111,25 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
 
   const colabDownloadQueue: string[] = [];
   const driveDownloadQueue: string[] = [];
+  const frameOnlyQueue: string[] = [];
   const uploadBuffer: BufferedUploadItem[] = [];
   const transcribingMap = new Map<string, InFlightTranscription>();
   const googleTranslateQueue: string[] = [];
   const notebookTranslateQueue: string[] = [];
   const postProcessQueue: string[] = [];
+  const pendingFrameUploads = new Map<string, Promise<void>>();
 
   let sourceCount = Math.max(0, ctx.initialSourceCount);
   let activeColabDownloads = 0;
   let activeDriveDownloads = 0;
+  let activeFrameOnly = 0;
   let activeUploads = 0;
   let activeTranscriptFetches = 0;
   let activeGoogleTranslates = 0;
   let activeNotebookTranslates = 0;
   let activePostProcess = 0;
   let downloadWorkersDone = false;
+  let frameOnlyWorkersDone = false;
   let uploadWorkersDone = false;
   let transcribePollerDone = false;
   let translateWorkersDone = false;
@@ -160,11 +167,13 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
     const doneCount = ids.filter((id) => taskComplete(store.row(id))).length;
     const dlCount = activeColabDownloads + activeDriveDownloads;
     const trCount = activeGoogleTranslates + activeNotebookTranslates + googleTranslateQueue.length + notebookTranslateQueue.length;
+    const frameCount = activeFrameOnly + pendingFrameUploads.size;
     const parts: string[] = [];
     if (dlCount > 0) parts.push(`下载 ${dlCount}`);
     if (uploadBuffer.length > 0) parts.push(`待传 ${uploadBuffer.length}`);
     if (activeUploads > 0) parts.push(`上传 ${activeUploads}`);
     if (transcribingMap.size + activeTranscriptFetches > 0) parts.push(`转录 ${transcribingMap.size + activeTranscriptFetches}`);
+    if (frameCount > 0) parts.push(`抽帧 ${frameCount}`);
     if (trCount > 0) parts.push(`翻译 ${trCount}`);
     parts.push(`已完成 ${doneCount}/${ids.length}`);
     parts.push(`来源 ${sourceCount}/${MAX_NOTEBOOK_SOURCES}`);
@@ -188,12 +197,64 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
     wakeAll();
   };
 
+  const colabSupportsFrames = Boolean(ctx.colabControl?.capabilities?.includes("extract-frames"));
+
+  const startGyazoUpload = (rowId: string, collageDataUrl: string, fileName: string): void => {
+    if (!ctx.uploadGyazo) {
+      void ctx.patch(rowId, { framePhase: "failed", frameError: "未配置 Gyazo 上传通道。" }).catch(() => undefined);
+      return;
+    }
+    const task = (async () => {
+      try {
+        await ctx.patch(rowId, { framePhase: "working", frameError: "" });
+        const uploaded = await ctx.uploadGyazo!({ dataUrl: collageDataUrl, filename: fileName });
+        await ctx.patch(rowId, { frameUrl: uploaded.url, framePhase: "done", frameError: "" });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await ctx.patch(rowId, { framePhase: "failed", frameError: msg }).catch(() => undefined);
+      } finally {
+        pendingFrameUploads.delete(rowId);
+        emitTelemetry();
+        wakeAll();
+      }
+    })();
+    pendingFrameUploads.set(rowId, task);
+    emitTelemetry();
+  };
+
+  const cleanupFailedSource = async (rowId: string, sourceId: string): Promise<boolean> => {
+    if (!sourceId) return false;
+    const row = store.row(rowId);
+    if (!requirementsFor(row).autoDelete || row.sourceDeleted) return false;
+    try {
+      const delResult = await ctx.api("delete-sources", { sourceIds: [sourceId], deleteAll: false }, 60_000);
+      const deletedSet = new Set<string>(delResult?.deleted || []);
+      if (deletedSet.has(sourceId)) {
+        sourceCount = Math.max(0, sourceCount - 1);
+        await ctx.patch(rowId, { sourceDeleted: true, note: "失败来源已自动移除" }).catch(() => undefined);
+        emitTelemetry();
+        wakeAll();
+        return true;
+      }
+    } catch {
+      // Best-effort cleanup: leave row error intact and keep sourceDeleted=false
+    }
+    return false;
+  };
+
   // Partition rows into their initial pipeline stages
   for (const id of ids) {
     const row = store.row(id);
+    const wantFrames = Boolean(requirementsFor(row).extractFrames && !row.frameUrl && row.url);
     if (!needsMedia(row)) {
+      if (wantFrames && colabSupportsFrames) {
+        frameOnlyQueue.push(id);
+      }
       enqueueAfterTranscript(id);
     } else if (row.sourceId && !row.sourceDeleted) {
+      if (wantFrames && colabSupportsFrames) {
+        frameOnlyQueue.push(id);
+      }
       transcribingMap.set(row.sourceId, {
         rowId: id,
         sourceId: row.sourceId,
@@ -205,6 +266,9 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
     } else if (row.provider === "existing") {
       throw new Error("选中来源已不存在且没有下载链接，请重新添加链接；已有正文仍保留。");
     } else if (isSocialPlatform(row.provider)) {
+      colabDownloadQueue.push(id);
+    } else if (wantFrames && colabSupportsFrames && extractDriveFileId(row.url)) {
+      // Single-download path for Drive videos when video frame extraction is enabled
       colabDownloadQueue.push(id);
     } else {
       driveDownloadQueue.push(id);
@@ -319,21 +383,37 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
       const id = colabDownloadQueue.shift();
       if (!id) break;
       const row = store.row(id);
-      const normalized = socialMediaLink(row.url)?.url;
+      const normalized = socialMediaLink(row.url)?.url || (extractDriveFileId(row.url) ? row.url.trim() : "");
       if (!normalized) {
         await ctx.patch(id, { phase: "failed", error: "不支持的视频链接。", note: "" });
         continue;
       }
 
+      const wantFrames = Boolean(requirementsFor(row).extractFrames && !row.frameUrl && colabSupportsFrames);
+      const maxFrames = Math.max(1, Math.min(16, Number(options.frameMaxCount) || 12));
+
       activeColabDownloads += 1;
       emitTelemetry();
       try {
-        await ctx.patch(id, { locked: true, phase: "working", error: "", note: "Colab 下载中…" });
+        await ctx.patch(id, {
+          locked: true,
+          phase: "working",
+          error: "",
+          note: wantFrames ? "Colab 下载并抽帧中…" : "Colab 下载中…",
+          ...(wantFrames ? { framePhase: "working" as const, frameError: "" } : {})
+        });
         const taskId = `${ctx.runId}-${id}`;
         const postId = row.displayId || `video_${id.replace(/-/g, "").slice(0, 12)}`;
         const submit = decodeColabControlValue(
           await ctx.callColab("prepare_download", [
-            { taskId, postId, url: normalized, autoId: !row.displayId }
+            {
+              taskId,
+              postId,
+              url: normalized,
+              autoId: !row.displayId,
+              extractFrames: wantFrames,
+              maxFrames
+            }
           ])
         ) as { ok?: boolean; jobId?: string; error?: string };
         const jobId = String(submit?.jobId || "").trim();
@@ -346,8 +426,8 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
           }
         });
         const preparedId = String(dl.preparedId || "").trim();
-        const fileName = String(dl.fileName || `${postId}.m4a`);
-        const mimeType = String(dl.mimeType || "audio/mp4");
+        const fileName = String(dl.fileName || `${postId}.mp3`);
+        const mimeType = String(dl.mimeType || "audio/mpeg");
         const size = Number(dl.size) || 0;
         if (!preparedId || size <= 0) {
           throw new Error("Colab 下载完成但未返回有效文件信息。");
@@ -363,6 +443,17 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
           await ctx.patch(id, { phase: "pending", error: "", note: "已暂停，尚未上传" });
           break;
         }
+        if (wantFrames && dl.frames && typeof dl.frames === "object") {
+          if (typeof dl.frames.collageDataUrl === "string" && dl.frames.collageDataUrl) {
+            startGyazoUpload(id, dl.frames.collageDataUrl, `${postId}_frames.jpg`);
+          } else if (dl.frames.mediaKind === "non_video") {
+            await ctx.patch(id, { framePhase: "done", frameError: "" });
+          } else if (dl.frames.error) {
+            await ctx.patch(id, { framePhase: "failed", frameError: String(dl.frames.error) });
+          } else {
+            await ctx.patch(id, { framePhase: "done", frameError: "" });
+          }
+        }
         await ctx.patch(id, { note: "已下载，等待上传…" });
         uploadBuffer.push({ kind: "colab", rowId: id, preparedId, fileName, mimeType, size, cleanup });
         wakeAll();
@@ -371,10 +462,20 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
         if (msg === "ABORTED_BY_PAUSE" || ctx.isPaused()) {
           const cur = store.row(id);
           if (!cur.sourceId && !cur.creationUnconfirmed) {
-            await ctx.patch(id, { phase: "pending", error: "", note: "已暂停，尚未上传" });
+            await ctx.patch(id, {
+              phase: "pending",
+              error: "",
+              note: "已暂停，尚未上传",
+              ...(wantFrames && !cur.frameUrl ? { framePhase: "pending" as const } : {})
+            });
           }
         } else {
-          await ctx.patch(id, { phase: "failed", error: msg, note: "" });
+          await ctx.patch(id, {
+            phase: "failed",
+            error: msg,
+            note: "",
+            ...(wantFrames && !store.row(id).frameUrl ? { framePhase: "failed" as const, frameError: msg } : {})
+          });
         }
       } finally {
         activeColabDownloads = Math.max(0, activeColabDownloads - 1);
@@ -547,6 +648,9 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
           await ctx.patch(item.rowId, { phase: "pending", error: "", note: "已暂停，尚未上传" });
         } else {
           await ctx.patch(item.rowId, { phase: "failed", error: msg, note: "" });
+          if (cur.sourceId && !cur.sourceDeleted) {
+            await cleanupFailedSource(item.rowId, cur.sourceId);
+          }
         }
       } finally {
         activeUploads = Math.max(0, activeUploads - 1);
@@ -585,13 +689,19 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
           throw new Error("未返回唯一匹配的来源转录，来源保留。");
         }
         await ctx.extracted(entry.rowId, records[0]);
-        enqueueAfterTranscript(entry.rowId);
+        const updated = store.row(entry.rowId);
+        if (updated.error || updated.phase === "failed") {
+          await cleanupFailedSource(entry.rowId, entry.sourceId);
+        } else {
+          enqueueAfterTranscript(entry.rowId);
+        }
       } catch (err) {
         await ctx.patch(entry.rowId, {
           phase: "failed",
           error: err instanceof Error ? err.message : String(err),
           note: ""
         });
+        await cleanupFailedSource(entry.rowId, entry.sourceId);
       } finally {
         activeTranscriptFetches = Math.max(0, activeTranscriptFetches - 1);
         emitTelemetry();
@@ -631,6 +741,7 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
                   error: `${entry.sourceName}：NotebookLM 返回来源处理失败状态。`,
                   note: ""
                 });
+                await cleanupFailedSource(entry.rowId, sourceId);
               } else if (st.ready) {
                 fetchQueue.push(entry);
                 transcribingMap.delete(sourceId);
@@ -647,8 +758,10 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
                 entry.missingPolls += 1;
                 if (entry.missingPolls >= 3) {
                   transcribingMap.delete(sourceId);
+                  sourceCount = Math.max(0, sourceCount - 1);
                   await ctx.patch(entry.rowId, {
                     phase: "failed",
+                    sourceDeleted: true,
                     error: "NotebookLM 来源在处理过程中消失，已停止等待。",
                     note: ""
                   });
@@ -660,6 +773,7 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
                   error: "NotebookLM 处理来源超时（超过 20 分钟）。",
                   note: ""
                 });
+                await cleanupFailedSource(entry.rowId, sourceId);
               }
             }
           }
@@ -867,10 +981,60 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
     }
   };
 
+  // Stage 1C: Frame-only backfill workers (for rows that already have transcripts or in-flight sources)
+  const runFrameOnlyWorker = async (): Promise<void> => {
+    while (!ctx.isPaused() && !fatalError) {
+      const id = frameOnlyQueue.shift();
+      if (!id) break;
+      const row = store.row(id);
+      const targetUrl = socialMediaLink(row.url)?.url || (extractDriveFileId(row.url) ? row.url.trim() : "");
+      if (!targetUrl) {
+        await ctx.patch(id, { framePhase: "failed", frameError: "不支持的视频链接，无法抽帧。" });
+        continue;
+      }
+      activeFrameOnly += 1;
+      emitTelemetry();
+      try {
+        await ctx.patch(id, { framePhase: "working", frameError: "" });
+        const taskId = `${ctx.runId}-frame-${id}`;
+        const postId = row.displayId || `video_${id.replace(/-/g, "").slice(0, 12)}`;
+        const maxFrames = Math.max(1, Math.min(16, Number(options.frameMaxCount) || 12));
+        const submit = decodeColabControlValue(
+          await ctx.callColab("extract_video_frames", [{ taskId, postId, url: targetUrl, maxFrames }])
+        ) as { ok?: boolean; jobId?: string; error?: string };
+        const jobId = String(submit?.jobId || "").trim();
+        if (!jobId) {
+          throw new Error(submit?.error || "Colab 未返回抽帧任务编号。");
+        }
+        const res = await pollColabJob(jobId);
+        if (typeof res.collageDataUrl === "string" && res.collageDataUrl) {
+          startGyazoUpload(id, res.collageDataUrl, `${postId}_frames.jpg`);
+        } else if (res.mediaKind === "non_video") {
+          await ctx.patch(id, { framePhase: "done", frameError: "" });
+        } else if (res.error) {
+          await ctx.patch(id, { framePhase: "failed", frameError: String(res.error) });
+        } else {
+          await ctx.patch(id, { framePhase: "done", frameError: "" });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "ABORTED_BY_PAUSE" || ctx.isPaused()) {
+          await ctx.patch(id, { framePhase: "pending", frameError: "" });
+        } else {
+          await ctx.patch(id, { framePhase: "failed", frameError: msg });
+        }
+      } finally {
+        activeFrameOnly = Math.max(0, activeFrameOnly - 1);
+        emitTelemetry();
+        wakeAll();
+      }
+    }
+  };
+
   // Stage 3C: Post-process worker (batched sheet registration + concurrent batch source deletion)
   const runPostProcessWorker = async (): Promise<void> => {
     while (!ctx.isPaused() && !fatalError) {
-      const upstreamDrained = translateWorkersDone;
+      const upstreamDrained = translateWorkersDone && frameOnlyWorkersDone && pendingFrameUploads.size === 0;
       if (postProcessQueue.length === 0) {
         if (upstreamDrained) break;
         await waitChange(400);
@@ -888,6 +1052,13 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
       activePostProcess += batchIds.length;
       emitTelemetry();
       try {
+        // Wait for any in-flight Gyazo collage upload for these rows so Sheet registration includes frame_url
+        for (const id of batchIds) {
+          const uploadPromise = pendingFrameUploads.get(id);
+          if (uploadPromise) await uploadPromise;
+        }
+        if (ctx.isPaused()) break;
+
         const completed = batchIds.filter((id) => {
           const r = store.row(id);
           return rowComplete(r, requirementsFor(r).translate);
@@ -946,6 +1117,7 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
   // Launch all stages concurrently!
   const colabCount = colabDownloadQueue.length > 0 ? Math.min(MAX_COLAB_DOWNLOADS, colabDownloadQueue.length) : 0;
   const driveCount = driveDownloadQueue.length > 0 ? Math.min(MAX_DRIVE_DOWNLOADS, driveDownloadQueue.length) : 0;
+  const frameOnlyCount = frameOnlyQueue.length > 0 ? Math.min(MAX_FRAME_ONLY_WORKERS, frameOnlyQueue.length) : 0;
   const hasMediaToUpload = colabCount > 0 || driveCount > 0;
   const uploadCount = hasMediaToUpload ? Math.min(MAX_UPLOADS, colabDownloadQueue.length + driveDownloadQueue.length) : 0;
   const fetchCount = hasMediaToUpload || transcribingMap.size > 0 ? MAX_TRANSCRIPT_FETCHES : 0;
@@ -955,6 +1127,13 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
     ...Array.from({ length: driveCount }, () => runDriveDownloadWorker())
   ]).finally(() => {
     downloadWorkersDone = true;
+    wakeAll();
+  });
+
+  const frameOnlyPromise = Promise.all(
+    Array.from({ length: frameOnlyCount }, () => runFrameOnlyWorker())
+  ).finally(() => {
+    frameOnlyWorkersDone = true;
     wakeAll();
   });
 
@@ -982,12 +1161,17 @@ export async function runConcurrentPipeline(ctx: ConcurrentPipelineContext): Pro
 
   await Promise.all([
     downloadsPromise,
+    frameOnlyPromise,
     uploadsPromise,
     pollerPromise,
     fetchesPromise,
     translatesPromise,
     postProcessPromise
   ]);
+
+  if (pendingFrameUploads.size > 0) {
+    await Promise.allSettled([...pendingFrameUploads.values()]);
+  }
 
   if (uploadBuffer.length > 0) {
     await cleanupBufferedUploads();

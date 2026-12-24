@@ -13,6 +13,7 @@ export type RowRequirements = {
   autoRegister: boolean;
   databaseUrl: string;
   autoDelete: boolean;
+  extractFrames?: boolean;
 };
 export type RecordRow = TranscriptRecord & {
   creationUnconfirmed?:boolean;
@@ -21,6 +22,9 @@ export type RecordRow = TranscriptRecord & {
   provider: "drive" | "facebook" | "instagram" | "tiktok" | "existing" | "";
   locked: boolean; phase: "pending" | "working" | "done" | "failed";
   translationPhase: "pending" | "working" | "done" | "failed";
+  frameUrl?: string;
+  framePhase?: "pending" | "working" | "done" | "failed";
+  frameError?: string;
   note: string; registeredKey?: string;
   requirements?: RowRequirements; taskDone?: boolean; registeredTarget?: string;
 };
@@ -54,7 +58,10 @@ export function sheetTarget(value: string): string {
   try { const u = new URL(value); return `${u.pathname.match(/\/d\/([^/]+)/)?.[1] || ""}:${u.searchParams.get("gid") || new URLSearchParams(u.hash.slice(1)).get("gid") || ""}`; } catch { return value; }
 }
 export async function registrationKey(row: RecordRow, target = ""): Promise<string> {
-  const data = new TextEncoder().encode(JSON.stringify([sheetTarget(target), row.displayId, row.transcript, row.translation || ""]));
+  const payload = row.frameUrl
+    ? [sheetTarget(target), row.displayId, row.transcript, row.translation || "", row.frameUrl]
+    : [sheetTarget(target), row.displayId, row.transcript, row.translation || ""];
+  const data = new TextEncoder().encode(JSON.stringify(payload));
   const hash = await crypto.subtle.digest("SHA-256", data);
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -99,7 +106,8 @@ export function retryRequirements(row: RecordRow, current: RowRequirements): Row
     translateProvider: current.translateProvider ?? previous.translateProvider,
     targetLang: current.targetLang ?? previous.targetLang,
     autoRegister: previous.autoRegister || current.autoRegister,
-    databaseUrl: current.autoRegister ? current.databaseUrl : previous.databaseUrl || current.databaseUrl
+    databaseUrl: current.autoRegister ? current.databaseUrl : previous.databaseUrl || current.databaseUrl,
+    extractFrames: current.extractFrames ?? previous.extractFrames
   };
 }
 export function rowIssue(row: RecordRow): string {
@@ -154,7 +162,7 @@ export function applyWorkspaceCommand(state: Workspace, command: WorkspaceComman
     if (next.lease) throw new Error("请先暂停，再删除记录。");
     const ids = new Set(command.rowIds); next.rows = next.rows.filter((row) => !ids.has(row.rowId));
   } else if (command.type === "widths") {
-    if (command.widths.length !== 4) throw new Error("列宽数量无效");
+    if (command.widths.length !== 4 && command.widths.length !== 6) throw new Error("列宽数量无效");
     next.widths = command.widths.map((value) => Math.max(90, Math.min(1200, Number(value) || 160)));
   }
   next.revision++; return next;

@@ -9,6 +9,7 @@ const allowedApis = new Set<ColabApiName>([
   "cancel_batch",
   "shutdown",
   "prepare_download",
+  "extract_video_frames",
   "upload_prepared",
   "poll_job",
   "discard_prepared"

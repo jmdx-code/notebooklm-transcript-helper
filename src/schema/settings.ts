@@ -14,6 +14,8 @@ export const panelSettingsSchema: JSONSchemaType<PanelSettings> = {
     importMode: { type: "string", enum: ["drive", "facebook"], default: "drive" },
     facebookImportOpen: { type: "boolean", default: false },
     facebookAutoRegister: { type: "boolean", default: false },
+    frameExtractEnabled: { type: "boolean", default: false },
+    frameMaxCount: { type: "number", default: 12 },
     minimized: { type: "boolean", default: false },
     layout: {
       type: "object",
@@ -39,6 +41,8 @@ export const panelSettingsSchema: JSONSchemaType<PanelSettings> = {
     "importMode",
     "facebookImportOpen",
     "facebookAutoRegister",
+    "frameExtractEnabled",
+    "frameMaxCount",
     "minimized",
     "layout"
   ],
@@ -49,8 +53,9 @@ export const sheetSettingsSchema: JSONSchemaType<SheetSettings> = {
   type: "object",
   properties: {
     deploymentUrl: { type: "string", default: "" },
-    databaseUrl: { type: "string", default: "" }
+    databaseUrl: { type: "string", default: "" },
+    gyazoToken: { type: "string", default: "" }
   },
-  required: ["deploymentUrl", "databaseUrl"],
+  required: ["deploymentUrl", "databaseUrl", "gyazoToken"],
   default: {}
 };

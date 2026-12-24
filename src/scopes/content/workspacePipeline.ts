@@ -28,6 +28,8 @@ export type PipelineOptions = {
   autoDelete: boolean;
   autoRegister: boolean;
   databaseUrl: string;
+  extractFrames?: boolean;
+  frameMaxCount?: number;
 };
 export class WorkspacePipeline {
   busy = false; paused = false;
@@ -100,6 +102,16 @@ export class WorkspacePipeline {
         const row = this.store.row(id);
         await this.patch(id, { requirements: retryIds ? retryRequirements(row, options) : row.requirements || { ...options }, taskDone: false });
       }
+      const frameNeededIds = ids.filter((id) => {
+        const r = this.store.row(id);
+        return Boolean(requirementsFor(r).extractFrames && !r.frameUrl && r.url);
+      });
+      if (frameNeededIds.length > 0) {
+        const settings = await extensionClient.getSettings();
+        if (!String(settings.gyazoToken || "").trim()) {
+          throw new Error("已开启视频抽帧，请先点击右上角齿轮图标填入 Gyazo Access Token。");
+        }
+      }
       const summary = await this.api("get-source-summary", {}, 60_000);
       const newCount = ids.filter((id) => { const r = this.store.row(id); return needsMedia(r) && (!r.sourceId || r.sourceDeleted); }).length;
       if (ids.every((id) => !requirementsFor(this.store.row(id)).autoDelete) && newCount > Math.max(0, 50 - summary.totalSources)) throw new Error(`自动移除已关闭，当前只能再导入 ${Math.max(0, 50 - summary.totalSources)} 个来源，请减少输入。`);
@@ -115,28 +127,33 @@ export class WorkspacePipeline {
         const r = this.store.row(id);
         return needsMedia(r) && (!r.sourceId || r.sourceDeleted) && isSocialPlatform(r.provider);
       });
+      const colabRequiredIds = Array.from(new Set([...socialFreshIds, ...(canUseConcurrent ? frameNeededIds : [])]));
 
-      if (canUseConcurrent && socialFreshIds.length > 0) {
+      if (canUseConcurrent && colabRequiredIds.length > 0) {
         let foundControl: ColabControlEvent | null = null;
         try {
           foundControl = decodeColabControlValue(await extensionClient.findReusableColabRuntime()) as ColabControlEvent | null;
         } catch (error) {
-          await this.revertUnstartedColabRows(socialFreshIds);
+          await this.revertUnstartedColabRows(colabRequiredIds);
           throw new ColabNotStartedError(error instanceof Error ? error.message : "Colab 会话检查失败；本批尚未开始。");
         }
         if (!foundControl) {
-          await this.revertUnstartedColabRows(socialFreshIds);
+          await this.revertUnstartedColabRows(colabRequiredIds);
           throw new ColabNotStartedError("未启动 Colab 临时后端。请启动后端后直接点击开始 / 继续；本批尚未开始。");
         }
-        if (!supportsSocialTasks(socialFreshIds.map((id) => this.store.row(id).url), foundControl.capabilities)) {
-          await this.revertUnstartedColabRows(socialFreshIds);
+        if (socialFreshIds.length > 0 && !supportsSocialTasks(socialFreshIds.map((id) => this.store.row(id).url), foundControl.capabilities)) {
+          await this.revertUnstartedColabRows(colabRequiredIds);
           throw new ColabNotStartedError("Colab 后端版本不支持 Instagram / TikTok，请重新启动后端；本批尚未开始。");
+        }
+        if (frameNeededIds.length > 0 && !foundControl.capabilities?.includes("extract-frames")) {
+          await this.revertUnstartedColabRows(colabRequiredIds);
+          throw new ColabNotStartedError("Colab 后端版本较旧，不支持视频抽帧，请在插件弹窗重新启动 Colab 后端；本批尚未开始。");
         }
         colabControl = foundControl;
       }
 
       const supportsStreamingColab =
-        socialFreshIds.length === 0 ||
+        colabRequiredIds.length === 0 ||
         Boolean(colabControl?.capabilities?.includes("streaming-jobs"));
 
       if (canUseConcurrent && supportsStreamingColab) {
@@ -156,6 +173,7 @@ export class WorkspacePipeline {
           downloadDrive: (url, onProgress) => this.drive.download(url, onProgress),
           callColab: (apiName, data) =>
             extensionClient.callColab({ baseUrl: colabControl!.base_url, token: colabControl!.token, apiName, data }),
+          uploadGyazo: (request) => extensionClient.uploadGyazo(request),
           translateGoogle: (rows, lang, paused, checkpoint, hooks) =>
             this.translateGoogle(rows, lang, paused, checkpoint, hooks),
           translateNotebook: (rows, paused, checkpoint, hooks) =>
@@ -237,7 +255,23 @@ export class WorkspacePipeline {
       const records=(result.records||[]).filter(r=>r.sourceId===row.sourceId);
       if(records.length!==1)throw new Error("未返回唯一匹配的来源转录，来源保留。");
       await this.extracted(id, records[0]);
-    } catch (error) { await this.patch(id, { phase: "failed", error: error.message, note: "" }); }
+      const updated = this.store.row(id);
+      if ((updated.error || updated.phase === "failed") && requirementsFor(updated).autoDelete && updated.sourceId && !updated.sourceDeleted) {
+        const del = await this.api("delete-sources", { sourceIds: [updated.sourceId], deleteAll: false }, 60_000).catch(() => null);
+        if ((del?.deleted || []).includes(updated.sourceId)) {
+          await this.patch(id, { sourceDeleted: true, note: "失败来源已自动移除" });
+        }
+      }
+    } catch (error) {
+      await this.patch(id, { phase: "failed", error: error.message, note: "" });
+      const updated = this.store.row(id);
+      if (requirementsFor(updated).autoDelete && updated.sourceId && !updated.sourceDeleted) {
+        const del = await this.api("delete-sources", { sourceIds: [updated.sourceId], deleteAll: false }, 60_000).catch(() => null);
+        if ((del?.deleted || []).includes(updated.sourceId)) {
+          await this.patch(id, { sourceDeleted: true, note: "失败来源已自动移除" });
+        }
+      }
+    }
   }
   private async driveRow(id: string) {
     let row = this.store.row(id);
@@ -433,7 +467,16 @@ export class WorkspacePipeline {
     if (!onlyChanged) for (const row of rows) await this.patch(row.rowId, { requirements: { ...requirementsFor(row), autoRegister: true, databaseUrl: url }, taskDone: false });
     if (rows.some((r) => !r.displayId)) throw new Error("存在空 ID，无法登记。");
     if (new Set(rows.map((r) => r.displayId)).size !== rows.length) throw new Error("存在重复 ID，登记可能覆盖记录，请先核对表格。");
-    const snapshots = (await Promise.all(rows.map(async (r) => ({ rowId: r.rowId, key: await registrationKey(r, url), data: { post_id: r.displayId, audio_content: r.transcript, audio_content_zh: r.translation || "" } }))))
+    const snapshots = (await Promise.all(rows.map(async (r) => ({
+      rowId: r.rowId,
+      key: await registrationKey(r, url),
+      data: {
+        post_id: r.displayId,
+        audio_content: r.transcript,
+        audio_content_zh: r.translation || "",
+        ...(r.frameUrl ? { frame_url: r.frameUrl } : {})
+      }
+    }))))
       .filter((s) => !onlyChanged || this.store.row(s.rowId).registeredKey !== s.key || Boolean(this.store.row(s.rowId).registrationError));
     const batches = chunkSheetRegistrationRecords(snapshots.map((s) => s.data), url);
     for (const batch of batches) {
@@ -466,6 +509,33 @@ export class WorkspacePipeline {
     }
     this.report(`登记成功 ${analysis.success}，失败 ${analysis.failed}`, analysis.failed > 0);
     if (analysis.failed > 0) throw new Error("部分记录未确认登记成功，队列已暂停，来源保留；请检查 ID 单元格备注后重试。");
+  }
+  async cleanFailedSources() {
+    await this.execute(async () => {
+      const summary = await this.api("get-source-summary", {}, 60_000);
+      const statuses = (summary?.statuses && typeof summary.statuses === "object" ? summary.statuses : {}) as Record<string, { failed?: boolean }>;
+      const failedIds = Object.entries(statuses)
+        .filter(([, st]) => Boolean(st?.failed))
+        .map(([sourceId]) => sourceId);
+      if (!failedIds.length) {
+        this.report("当前笔记本中未检测到失败的来源。");
+        return false;
+      }
+      this.report(`检测到 ${failedIds.length} 个失败来源，正在批量清理…`);
+      const result = await this.api("delete-sources", { sourceIds: failedIds, deleteAll: false }, 120_000);
+      const deleted = new Set<string>(result?.deleted || []);
+      for (const row of this.store.state.rows) {
+        if (row.sourceId && deleted.has(row.sourceId)) {
+          await this.patch(row.rowId, { sourceDeleted: true });
+        }
+      }
+      const failedCount = Array.isArray(result?.failed) ? result.failed.length : Math.max(0, failedIds.length - deleted.size);
+      if (failedCount > 0) {
+        throw new Error(`已清理 ${deleted.size} 个失败来源，另有 ${failedCount} 个未能删除。`);
+      }
+      this.report(`已清理 ${deleted.size} 个失败来源。`);
+      return false;
+    });
   }
   async deleteSources() {
     await this.execute(async () => {

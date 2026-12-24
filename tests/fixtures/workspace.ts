@@ -29,20 +29,38 @@ try {
   const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
   history.replaceState({}, "", `/notebook/${id}`);
   let saved = await loadWorkspace(id);
-  if (!localStorage.getItem("workspace-fixture-initialized")) {
+  const sampleCollage = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="180" viewBox="0 0 480 180">' +
+      '<rect width="480" height="180" fill="#181c28"/>' +
+      '<rect x="6" y="6" width="152" height="80" rx="4" fill="#3a528a"/><text x="14" y="78" fill="#fff" font-size="11" font-family="monospace">00:01</text>' +
+      '<rect x="164" y="6" width="152" height="80" rx="4" fill="#4f6d9e"/><text x="172" y="78" fill="#fff" font-size="11" font-family="monospace">00:04</text>' +
+      '<rect x="322" y="6" width="152" height="80" rx="4" fill="#365c6b"/><text x="330" y="78" fill="#fff" font-size="11" font-family="monospace">00:08</text>' +
+      '<rect x="6" y="94" width="152" height="80" rx="4" fill="#68548c"/><text x="14" y="166" fill="#fff" font-size="11" font-family="monospace">00:12</text>' +
+      '<rect x="164" y="94" width="152" height="80" rx="4" fill="#7c566b"/><text x="172" y="166" fill="#fff" font-size="11" font-family="monospace">00:16</text>' +
+      '<rect x="322" y="94" width="152" height="80" rx="4" fill="#446d58"/><text x="330" y="166" fill="#fff" font-size="11" font-family="monospace">00:21</text>' +
+      '</svg>'
+  )}`;
+  if (!localStorage.getItem("workspace-fixture-initialized-v2")) {
+    if (saved.rows.length) {
+      await changeWorkspace(id, saved.revision, { type: "delete", rowIds: saved.rows.map((r) => r.rowId) }, 1);
+      saved = await loadWorkspace(id);
+    }
     const rows = Array.from({ length: 1000 }, (_, i) => {
       const row = newRow(i < 2 ? "" : `video_${i}`, i % 2 ? "https://www.facebook.com/reel/123456789012345" : "https://drive.google.com/file/d/1234567890abcdef/view");
       if (i >= 2) { row.locked = true; row.transcript = "မင်္ဂလာပါ။ 原始转录正文，长文完整保留。\n".repeat(30); row.phase = "done"; }
-      if (i >= 3) { row.translation = "这是一段完整的简体中文翻译，用于验证单元格展示、拖动列宽和复制全文。\n".repeat(30); row.translationPhase = "done"; }
-      if (i === 2) row.translationError = "翻译超时，原文和来源已保留，选中本行可重试。";
+      if (i >= 3) { row.translation = "这是一段完整的简体中文翻译，用于验证单元格展示、拖动列宽和复制全文。\n".repeat(30); row.translationPhase = "done"; row.frameUrl = sampleCollage; row.framePhase = "done"; }
+      if (i === 2) { row.translationError = "翻译超时，原文和来源已保留，选中本行可重试。"; row.frameError = "示例：抽帧上传超时"; row.framePhase = "failed"; }
       return row;
     });
-    await changeWorkspace(id, saved.revision, { type: "add", rows }, 1); localStorage.setItem("workspace-fixture-initialized", "1");
+    await changeWorkspace(id, saved.revision, { type: "add", rows }, 1); localStorage.setItem("workspace-fixture-initialized-v2", "1");
   }
-  let panel: PanelSettings = { aiTranslationEnabled:true, translateProvider:"google", targetLang:"简体中文", aiTranslationBatchSize:5, autoDeleteImported:true, autoRegisterImported:false, driveBatchSize:10, importMode:"drive",facebookImportOpen:false,facebookAutoRegister:false,minimized:false,layout:{width:1100,height:760,left:24,top:24} };
+  let panel: PanelSettings = { aiTranslationEnabled:true, translateProvider:"google", targetLang:"简体中文", aiTranslationBatchSize:5, autoDeleteImported:true, autoRegisterImported:false, driveBatchSize:10, importMode:"drive",facebookImportOpen:false,facebookAutoRegister:false,frameExtractEnabled:false,frameMaxCount:12,minimized:false,layout:{width:1100,height:760,left:24,top:24} };
+  let gyazoToken = "";
   Object.assign(extensionClient, {
-    getSettings: async () => ({ panel, databaseUrl:"",deploymentConfigured:false,deploymentUrl:"" }),
+    getSettings: async () => ({ panel, databaseUrl:"",deploymentConfigured:false,deploymentUrl:"",gyazoConfigured:Boolean(gyazoToken),gyazoToken }),
     savePanelSettings: async (value: PanelSettings) => {panel=value;}, saveDatabaseUrl: async () => undefined,
+    saveGyazoToken: async (value: string) => { gyazoToken = value; },
+    uploadGyazo: async () => ({ url: "https://i.gyazo.com/testfixture000000000000000000000001.jpg" }),
     getExtensionResources: () => ({iconUrl:"/assets/icon-128.png",extensionOrigin:location.origin,driveLoaderUrl:"/unused"}),
     loadWorkspace, changeWorkspace: (id,rev,command) => changeWorkspace(id,rev,command,1),
     upsertSheet: async () => { throw new Error("测试页面禁止外部登记"); },

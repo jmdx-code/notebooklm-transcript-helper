@@ -12,6 +12,8 @@ export type PanelSettings = {
   translateProvider: TranslateProvider;
   targetLang: string;
   aiTranslationBatchSize: number;
+  frameExtractEnabled: boolean;
+  frameMaxCount: number;
   autoDeleteImported: boolean;
   autoRegisterImported: boolean;
   driveBatchSize: number;
@@ -25,6 +27,7 @@ export type PanelSettings = {
 export type SheetSettings = {
   deploymentUrl: string;
   databaseUrl: string;
+  gyazoToken: string;
 };
 
 export type InjectSettings = {
@@ -32,6 +35,8 @@ export type InjectSettings = {
   databaseUrl: string;
   deploymentConfigured: boolean;
   deploymentUrl: string;
+  gyazoConfigured: boolean;
+  gyazoToken: string;
 };
 
 export type ExtensionResources = {
@@ -48,9 +53,19 @@ export type ColabApiName =
   | "cancel_batch"
   | "shutdown"
   | "prepare_download"
+  | "extract_video_frames"
   | "upload_prepared"
   | "poll_job"
   | "discard_prepared";
+
+export type GyazoUploadRequest = {
+  dataUrl: string;
+  filename?: string;
+};
+
+export type GyazoUploadResponse = {
+  url: string;
+};
 
 export type ColabApiRequest = {
   baseUrl: string;
@@ -82,6 +97,7 @@ export type SheetRecord = {
   post_id: string;
   audio_content: string;
   audio_content_zh: string;
+  frame_url?: string;
 };
 
 export type SheetUpsertRequest = {

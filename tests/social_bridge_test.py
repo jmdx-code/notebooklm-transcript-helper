@@ -15,8 +15,8 @@ from urllib.parse import urlparse
 
 source = Path(__file__).resolve().parents[1] / "colab/facebook_notebooklm_bridge.py"
 tree = ast.parse(source.read_text(encoding="utf-8"))
-names = {"_is_facebook_url", "_is_google_upload_url", "_social_url", "_find_media_file", "_probe_media", "_run_download_worker"}
-scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes)
+names = {"_safe_name", "_is_facebook_url", "_is_google_upload_url", "_social_url", "_extract_drive_file_id", "_media_url", "_find_media_file", "_probe_media", "_normalize_audio_for_notebooklm", "_run_download_worker"}
+scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes, Path=Path)
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), str(source), "exec"), scope)
 
 class BridgeTests(unittest.TestCase):
@@ -89,6 +89,27 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(scope["_probe_media"](Path("clip.mp4")), "video/mp4")
         self.assertEqual(scope["_probe_media"](Path("clip.m4a")), "audio/mp4")
 
+    def test_drive_and_media_urls(self):
+        self.assertEqual(scope["_extract_drive_file_id"]("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view"), "1AbCdEfGhIjKlMnOpQr")
+        self.assertEqual(scope["_media_url"]("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view"), ("drive", "1AbCdEfGhIjKlMnOpQr"))
+        self.assertEqual(scope["_media_url"]("https://fb.com/reel/123")[0], "facebook")
+        self.assertIsNone(scope["_media_url"]("https://evil.example.com/file/d/1234567890"))
+
+    def test_normalize_audio_converts_m4a_to_clean_mp3(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            src = folder / "clip.m4a"
+            src.write_bytes(b"fake-m4a-data")
+            def fake_run(cmd, **kw):
+                out_path = Path(cmd[-1])
+                out_path.write_bytes(b"ID3-fake-mp3-audio-bytes")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            scope["subprocess"] = types.SimpleNamespace(run=fake_run, DEVNULL=-3, PIPE=-1)
+            scope["shutil"] = types.SimpleNamespace(which=lambda name: "/usr/bin/ffmpeg")
+            normalized = scope["_normalize_audio_for_notebooklm"](src)
+            self.assertEqual(normalized.suffix, ".mp3")
+            self.assertFalse(src.exists(), "original m4a should be unlinked after mp3 normalization")
+
     def test_bridge_script_compiles_without_gradio(self):
         text = source.read_text(encoding="utf-8")
         compile(text, "facebook_notebooklm_bridge.py", "exec")
@@ -97,8 +118,15 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("register_callback(\"nlm_rpc\"", text)
         self.assertIn("native-callback://colab/", text)
         self.assertIn("streaming-jobs", text)
+        self.assertIn("extract-frames", text)
         self.assertIn("def prepare_download(", text)
         self.assertIn("def upload_prepared(", text)
+        self.assertIn("def extract_video_frames(", text)
+        self.assertIn("def _attach_frame_time_stats(", text)
+        self.assertIn("tile_bar_h = 20", text)
+        self.assertIn("max_bytes = 2_500_000", text)
+        self.assertIn("scale=640:640:force_original_aspect_ratio=decrease", text)
+        self.assertIn("bv[width<=480][height<=960]+ba", text)
         self.assertIn("def poll_job(", text)
         self.assertIn("def discard_prepared(", text)
 

@@ -385,3 +385,215 @@ test("single-row download failure is isolated and does not abort sibling rows", 
   assert.equal(taskComplete(store.row("r2")), true);
   assert.equal(store.row("r2").translation, "好的译文");
 });
+
+test("failed NotebookLM sources are auto-deleted when autoDelete is enabled while failed rows remain in table", async () => {
+  const rows = [1, 2].map((i) => ({
+    ...newRow(`vid_${i}`, `https://www.facebook.com/reel/30000000000000${i}`, `f${i}`),
+    requirements: { ...baseOptions, translate: false, autoDelete: true }
+  }));
+  const store = createTestStore(rows);
+  let paused = false;
+  let seq = 0;
+  const deletedSourceIds: string[] = [];
+  const sourceStates = new Map<string, { ready: boolean; failed: boolean; sourceName: string }>();
+  const jobs = new Map<string, any>();
+
+  await runConcurrentPipeline({
+    store: store as any,
+    runId: "run-failed-clean",
+    options: { ...baseOptions, translate: false, autoDelete: true },
+    ids: rows.map((r) => r.rowId),
+    initialSourceCount: 49,
+    colabControl: {
+      event_id: "ctrl-fc",
+      type: "control",
+      protocol: 1,
+      session_id: "nlm-123456789012",
+      base_url: "native-callback://colab/nlm-123456789012",
+      token: "t".repeat(48),
+      capabilities: ["shutdown", "native-callback", "streaming-jobs"]
+    },
+    isPaused: () => paused,
+    requestPause: () => { paused = true; },
+    guard: () => undefined,
+    patch: async (id, patch, automaticId) => {
+      await store.command({ type: "result", rowId: id, patch, automaticId });
+    },
+    extracted: async (id, record) => {
+      await store.command({
+        type: "result",
+        rowId: id,
+        patch: { sourceId: record.sourceId, transcript: record.transcript, phase: "done", error: "", note: "" }
+      });
+    },
+    api: async (action, payload = {}) => {
+      if (action === "prepare-remote-media-source") {
+        const sid = `src-fc-${++seq}`;
+        return { sourceId: sid, uploadUrl: `https://notebooklm.google.com/upload/${sid}` };
+      }
+      if (action === "get-source-summary") {
+        return { totalSources: 49 + sourceStates.size, sourceIds: [...sourceStates.keys()], statuses: Object.fromEntries(sourceStates) };
+      }
+      if (action === "extract-existing-sources") {
+        const sid = payload.sourceIds[0];
+        return { records: [{ sourceId: sid, sourceName: "vid_2.mp3", transcript: "ok transcript" }] };
+      }
+      if (action === "delete-sources") {
+        for (const sid of payload.sourceIds) {
+          deletedSourceIds.push(sid);
+          sourceStates.delete(sid);
+        }
+        return { deleted: payload.sourceIds, failed: [] };
+      }
+      throw new Error(`Unexpected ${action}`);
+    },
+    downloadDrive: async () => { throw new Error("unused"); },
+    callColab: async (apiName, data) => {
+      const arg = (data[0] || {}) as any;
+      if (apiName === "prepare_download") {
+        const jobId = `j-${arg.postId}`;
+        jobs.set(jobId, { status: "done", result: { preparedId: `p-${arg.postId}`, fileName: `${arg.postId}.mp3`, mimeType: "audio/mpeg", size: 512 } });
+        return { ok: true, jobId };
+      }
+      if (apiName === "upload_prepared") {
+        const isFirst = arg.preparedId === "p-vid_1";
+        sourceStates.set(arg.sourceId, { ready: !isFirst, failed: isFirst, sourceName: isFirst ? "vid_1.mp3" : "vid_2.mp3" });
+        jobs.set(`u-${arg.sourceId}`, { status: "done", result: { ok: true, sourceId: arg.sourceId } });
+        return { ok: true, jobId: `u-${arg.sourceId}` };
+      }
+      if (apiName === "poll_job") return { ok: true, ...jobs.get(arg.jobId) };
+      return { ok: true };
+    },
+    translateGoogle: async () => new Map(),
+    translateNotebook: async () => new Map(),
+    registerRows: async () => undefined,
+    report: () => undefined,
+    setTransientStatus: () => undefined,
+    timing: { colabPollMs: 10, sourcePollMs: 15, googleCoalesceMs: 10 }
+  });
+
+  const failedRow = store.row("f1");
+  const okRow = store.row("f2");
+  assert.equal(failedRow.phase, "failed");
+  assert.equal(failedRow.sourceDeleted, true, "failed source must be auto-removed");
+  assert.ok(deletedSourceIds.includes(failedRow.sourceId), "delete-sources must be called for failed source");
+  assert.equal(taskComplete(okRow), true, "sibling row succeeds after failed source slot is freed");
+  assert.equal(okRow.sourceDeleted, true);
+});
+
+test("single-download frame extraction uploads Gyazo collage in parallel and stores pure URL without duplicate downloads", async () => {
+  const frameOpts: PipelineOptions = { ...baseOptions, extractFrames: true, frameMaxCount: 6, autoRegister: true, databaseUrl: "https://docs.google.com/spreadsheets/d/abc/edit#gid=0" };
+  const rows = [
+    { ...newRow("fb_1", "https://www.facebook.com/reel/400000000000001", "fr1"), requirements: { ...frameOpts } }
+  ];
+  const store = createTestStore(rows);
+  let paused = false;
+  let prepareDownloadCalls = 0;
+  const prepareArgs: any[] = [];
+  const gyazoRequests: any[] = [];
+  const registeredFrameUrls: (string | undefined)[] = [];
+  const jobs = new Map<string, any>();
+  const sourceStates = new Map<string, { ready: boolean; failed: boolean; sourceName: string }>();
+
+  await runConcurrentPipeline({
+    store: store as any,
+    runId: "run-frames",
+    options: frameOpts,
+    ids: ["fr1"],
+    initialSourceCount: 0,
+    colabControl: {
+      event_id: "ctrl-frames",
+      type: "control",
+      protocol: 1,
+      session_id: "nlm-123456789012",
+      base_url: "native-callback://colab/nlm-123456789012",
+      token: "t".repeat(48),
+      capabilities: ["shutdown", "native-callback", "streaming-jobs", "extract-frames"]
+    },
+    isPaused: () => paused,
+    requestPause: () => { paused = true; },
+    guard: () => undefined,
+    patch: async (id, patch, automaticId) => {
+      await store.command({ type: "result", rowId: id, patch, automaticId });
+    },
+    extracted: async (id, record) => {
+      await store.command({
+        type: "result",
+        rowId: id,
+        patch: { sourceId: record.sourceId, transcript: record.transcript, phase: "done", error: "", note: "" }
+      });
+    },
+    api: async (action, payload = {}) => {
+      if (action === "prepare-remote-media-source") return { sourceId: "src-fr1", uploadUrl: "https://notebooklm.google.com/upload/src-fr1" };
+      if (action === "get-source-summary") return { totalSources: sourceStates.size, sourceIds: [...sourceStates.keys()], statuses: Object.fromEntries(sourceStates) };
+      if (action === "extract-existing-sources") return { records: [{ sourceId: "src-fr1", sourceName: "fb_1.mp3", transcript: "hello world" }] };
+      if (action === "delete-sources") {
+        sourceStates.clear();
+        return { deleted: payload.sourceIds, failed: [] };
+      }
+      throw new Error(`Unexpected ${action}`);
+    },
+    downloadDrive: async () => { throw new Error("unused"); },
+    callColab: async (apiName, data) => {
+      const arg = (data[0] || {}) as any;
+      if (apiName === "prepare_download") {
+        prepareDownloadCalls += 1;
+        prepareArgs.push(arg);
+        jobs.set("j-fr1", {
+          status: "done",
+          result: {
+            preparedId: "p-fr1",
+            fileName: "fb_1.mp3",
+            mimeType: "audio/mpeg",
+            size: 2048,
+            frames: {
+              collageDataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              frameCount: 6,
+              cols: 3,
+              timestampsMs: [1000, 4000, 8000, 12000, 16000, 20000]
+            }
+          }
+        });
+        return { ok: true, jobId: "j-fr1" };
+      }
+      if (apiName === "upload_prepared") {
+        sourceStates.set("src-fr1", { ready: true, failed: false, sourceName: "fb_1.mp3" });
+        jobs.set("u-fr1", { status: "done", result: { ok: true, sourceId: "src-fr1" } });
+        return { ok: true, jobId: "u-fr1" };
+      }
+      if (apiName === "poll_job") return { ok: true, ...jobs.get(arg.jobId) };
+      return { ok: true };
+    },
+    uploadGyazo: async (req) => {
+      gyazoRequests.push(req);
+      return { url: "https://i.gyazo.com/abcdef1234567890abcdef1234567890.jpg" };
+    },
+    translateGoogle: async (batchRows, _lang, _paused, checkpoint) => {
+      const out = new Map<string, string>();
+      for (const r of batchRows) {
+        await checkpoint(r.rowId, "你好世界");
+        out.set(r.rowId, "你好世界");
+      }
+      return out;
+    },
+    translateNotebook: async () => new Map(),
+    registerRows: async (regIds) => {
+      for (const id of regIds) {
+        registeredFrameUrls.push(store.row(id).frameUrl);
+        await store.command({ type: "result", rowId: id, patch: { registeredKey: "k1", registeredTarget: "abc:0" } });
+      }
+    },
+    report: () => undefined,
+    setTransientStatus: () => undefined,
+    timing: { colabPollMs: 10, sourcePollMs: 15, googleCoalesceMs: 10 }
+  });
+
+  assert.equal(prepareDownloadCalls, 1, "Must download video exactly ONCE for both transcript and frames");
+  assert.equal(prepareArgs[0].extractFrames, true);
+  assert.equal(prepareArgs[0].maxFrames, 6);
+  assert.equal(gyazoRequests.length, 1);
+  assert.equal(store.row("fr1").frameUrl, "https://i.gyazo.com/abcdef1234567890abcdef1234567890.jpg");
+  assert.equal(store.row("fr1").framePhase, "done");
+  assert.deepEqual(registeredFrameUrls, ["https://i.gyazo.com/abcdef1234567890abcdef1234567890.jpg"]);
+  assert.equal(taskComplete(store.row("fr1")), true);
+});

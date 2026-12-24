@@ -14,7 +14,7 @@ import {
   supportsColabShutdown
 } from "@/lib/colabProvider";
 import { schema, type SchemaType } from "@/schema";
-import type { ColabApiRequest, GoogleTranslateRequest, SheetUpsertRequest } from "@/types/messages";
+import type { ColabApiRequest, GoogleTranslateRequest, GyazoUploadRequest, SheetUpsertRequest } from "@/types/messages";
 import { useStorageLocal } from "@webextkits/storage-local";
 import { callColabControl } from "./colabService";
 import {
@@ -25,6 +25,7 @@ import {
   writeColabRuntime
 } from "./colabRuntimeManager";
 import { forgetGoogleTranslateTab, translateTextsViaGoogle } from "./googleTranslateService";
+import { uploadImageToGyazo } from "./gyazoService";
 import { upsertSheetRecords } from "./sheetService";
 import { loadWorkspace, changeWorkspace } from "./recordWorkspaceStore";
 import { validateWorkspaceAccess } from "@/lib/workspaceAccess";
@@ -89,6 +90,10 @@ async function handleRuntimeRequest(action: string | undefined, payload: any, se
   if (action === "translateGoogle") {
     if (!isNotebookSender(sender)) throw new Error("Google 翻译请求来源无效。");
     return translateTextsViaGoogle(payload as GoogleTranslateRequest);
+  }
+  if (action === "uploadGyazo") {
+    if (!isNotebookSender(sender)) throw new Error("Gyazo 图片上传请求来源无效。");
+    return handleGyazoUpload(payload as GyazoUploadRequest);
   }
   if (action === "loadFacebookJob") {
     if (!isNotebookSender(sender)) throw new Error("Facebook 任务查询来源无效。");
@@ -646,4 +651,9 @@ async function handleSheetUpsert(request: SheetUpsertRequest): Promise<unknown> 
     ...request,
     deploymentUrl: settings.deploymentUrl
   });
+}
+
+async function handleGyazoUpload(request: GyazoUploadRequest): Promise<unknown> {
+  const settings = await storage.getBucket(sheetSettingsStorageKey, { autoFillDefault: true });
+  return uploadImageToGyazo(request, settings.gyazoToken);
 }

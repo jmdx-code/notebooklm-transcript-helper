@@ -15,7 +15,9 @@ export default defineManifest({
     "https://drive.usercontent.google.com/*",
     "https://*.googleusercontent.com/outputframe.html*",
     "https://script.google.com/*",
-    "https://script.googleusercontent.com/*"
+    "https://script.googleusercontent.com/*",
+    "https://upload.gyazo.com/*",
+    "https://i.gyazo.com/*"
   ],
   background: {
     service_worker: "src/scopes/background/index.ts",
