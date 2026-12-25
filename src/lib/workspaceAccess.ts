@@ -3,7 +3,7 @@ export const WORKSPACE_ROUTE_MISMATCH = "记录与当前笔记本不匹配。";
 function notebookOrigin(value: string): string | undefined {
   try {
     const url = new URL(value);
-    if (url.protocol === "https:" && ["notebook.google.com", "notebooklm.google.com"].includes(url.hostname)) return url.origin;
+    if (url.protocol === "https:" && !url.port && ["notebook.google.com", "notebooklm.google.com"].includes(url.hostname)) return url.origin;
   } catch { /* Invalid URLs fail closed. */ }
 }
 

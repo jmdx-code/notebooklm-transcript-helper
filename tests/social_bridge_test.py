@@ -11,13 +11,15 @@ import io
 import queue
 import threading
 from unittest.mock import Mock, patch
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse
 
 source = Path(__file__).resolve().parents[1] / "colab/facebook_notebooklm_bridge.py"
 tree = ast.parse(source.read_text(encoding="utf-8"))
-names = {"_safe_name", "_is_facebook_url", "_is_google_upload_url", "_social_url", "_extract_drive_file_id", "_media_url", "_find_media_file", "_probe_media", "_normalize_audio_for_notebooklm", "_run_download_worker"}
-scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes, Path=Path)
-exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), str(source), "exec"), scope)
+names = {"_safe_name", "_escape_ytdlp_tmpl", "_is_facebook_url", "_is_google_upload_url", "_social_url", "_extract_drive_file_id", "_media_url", "_find_media_file", "_probe_media", "_normalize_audio_for_notebooklm", "_run_download_worker", "_GoogleOnlyRedirectHandler"}
+scope = dict(urlparse=urlparse, re=re, json=json, mimetypes=mimetypes, Path=Path, urllib=types.SimpleNamespace(request=urllib.request, error=urllib.error))
+exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names], type_ignores=[]), str(source), "exec"), scope)
 
 class BridgeTests(unittest.TestCase):
     def test_google_upload_urls(self):
@@ -129,5 +131,19 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("bv[width<=480][height<=960]+ba", text)
         self.assertIn("def poll_job(", text)
         self.assertIn("def discard_prepared(", text)
+
+    def test_escape_ytdlp_tmpl_prevents_percent_expansion(self):
+        self.assertEqual(scope["_escape_ytdlp_tmpl"]("clip_100%_%(title)s"), "clip_100%%_%%(title)s")
+        self.assertEqual(scope["_escape_ytdlp_tmpl"]("normal_id"), "normal_id")
+
+    def test_google_only_redirect_handler_blocks_untrusted_hosts(self):
+        handler = scope["_GoogleOnlyRedirectHandler"]()
+        req = urllib.request.Request("https://drive.usercontent.google.com/download?id=1234567890")
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/steal")
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://drive.usercontent.google.com/downgrade")
+        redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://doc-00-aa-docs.googleusercontent.com/docs/securesc/abc")
+        self.assertIsNotNone(redirected)
 
 if __name__ == "__main__": unittest.main()

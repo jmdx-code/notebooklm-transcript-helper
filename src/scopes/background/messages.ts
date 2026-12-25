@@ -517,7 +517,13 @@ function wait(ms: number): Promise<void> {
 }
 
 async function relayColabEvent(payload: any, sender: chrome.runtime.MessageSender): Promise<{ relayed: true }> {
-  if (!String(sender.url || sender.tab?.url || "").startsWith("https://colab.research.google.com/")) throw new Error("Colab 事件来源无效。");
+  let senderOrigin = "";
+  try {
+    senderOrigin = new URL(String(sender.url || "")).origin;
+  } catch {
+    senderOrigin = "";
+  }
+  if (sender.frameId !== 0 || senderOrigin !== "https://colab.research.google.com") throw new Error("Colab 事件来源无效。");
   const targetTabId = Number(payload?.targetTabId);
   const sessionId = String(payload?.sessionId || "");
   if (!/^[A-Za-z0-9_-]{12,100}$/u.test(sessionId)) {
@@ -534,6 +540,16 @@ async function relayColabEvent(payload: any, sender: chrome.runtime.MessageSende
     await preventColabTabDiscard(sender.tab.id);
   }
   if (payload?.targetTabId !== null && Number.isSafeInteger(targetTabId) && targetTabId >= 0) {
+    const targetTab = await chrome.tabs.get(targetTabId).catch(() => null);
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(String(targetTab?.url || "")).origin;
+    } catch {
+      targetOrigin = "";
+    }
+    if (!["https://notebook.google.com", "https://notebooklm.google.com"].includes(targetOrigin)) {
+      throw new Error("Colab 事件目标标签页无效。");
+    }
     await chrome.tabs.sendMessage(targetTabId, message, { frameId: 0 });
   } else {
     const tabs = await chrome.tabs.query({ url: ["https://notebook.google.com/*", "https://notebooklm.google.com/*"] });
@@ -543,9 +559,15 @@ async function relayColabEvent(payload: any, sender: chrome.runtime.MessageSende
 }
 
 async function relayColabFrameEvent(payload: any, sender: chrome.runtime.MessageSender): Promise<{ relayed: true }> {
-  const frameUrl = new URL(String(sender.url || ""));
-  const topUrl = new URL(String(sender.tab?.url || ""));
-  if (frameUrl.protocol !== "https:" || !frameUrl.hostname.endsWith(".googleusercontent.com") || frameUrl.pathname !== "/outputframe.html") {
+  let frameUrl: URL;
+  let topUrl: URL;
+  try {
+    frameUrl = new URL(String(sender.url || ""));
+    topUrl = new URL(String(sender.tab?.url || ""));
+  } catch {
+    throw new Error("Colab 输出事件来源无效。");
+  }
+  if (frameUrl.protocol !== "https:" || frameUrl.port || !frameUrl.hostname.endsWith(".googleusercontent.com") || frameUrl.pathname !== "/outputframe.html") {
     throw new Error("Colab 输出事件来源无效。");
   }
   if (topUrl.origin !== "https://colab.research.google.com") throw new Error("Colab 顶层页面来源无效。");

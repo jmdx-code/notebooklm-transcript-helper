@@ -213,11 +213,19 @@ function installMainGoogleTranslateBridge(): void {
   const win = window as WindowWithTranslate;
   if (win.__nlmGtMainBridgeHooked) return;
   win.__nlmGtMainBridgeHooked = true;
+  let boundHostToken = "";
 
   window.addEventListener("message", (evt: MessageEvent<unknown>) => {
     if (evt.source !== window || evt.origin !== TRANSLATE_ORIGIN) return;
     const data = asRecord(evt.data);
     if (strVal(data["channel"]) !== HOST_CHANNEL || strVal(data["direction"]) !== "to-main") return;
+    const hostToken = strVal(data["hostToken"]);
+    if (hostToken.length < 16) return;
+    if (!boundHostToken) {
+      boundHostToken = hostToken;
+    } else if (hostToken !== boundHostToken) {
+      return;
+    }
     const requestId = strVal(data["requestId"]);
     const action = strVal(data["action"]);
     const params = asRecord(data["params"]);
@@ -228,6 +236,7 @@ function installMainGoogleTranslateBridge(): void {
         {
           channel: HOST_CHANNEL,
           direction: "to-isolated",
+          hostToken: boundHostToken,
           requestId,
           ok,
           result,

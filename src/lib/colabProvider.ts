@@ -341,7 +341,7 @@ export function normalizeGradioControlUrl(value: unknown): string {
   try {
     const url = new URL(trimmed);
     const trustedHost = /^[a-z0-9-]+\.(?:gradio\.live|trycloudflare\.com|loca\.lt)$/iu.test(url.hostname);
-    if (url.protocol !== "https:" || !trustedHost) return "";
+    if (url.protocol !== "https:" || url.username || url.password || url.port || !trustedHost) return "";
     return url.origin;
   } catch {
     return "";

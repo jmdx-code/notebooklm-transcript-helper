@@ -478,13 +478,22 @@ function getState(): ColabBridgeState {
       bridgeToken: "",
       readyInfo: null,
       readySource: null,
-      readyOrigin: "*",
+      readyOrigin: "",
       fatalError: "",
       pending: new Map(),
       beforeUnloadDisabled: false
     };
   }
   return win.__nlmColabState;
+}
+
+function isValidOutputOrigin(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    return u.protocol === "https:" && !u.port && u.hostname.endsWith(".googleusercontent.com");
+  } catch {
+    return false;
+  }
 }
 
 function isTrustedOutputOrigin(origin: string, data: JsonRecord, state: ColabBridgeState): boolean {
@@ -494,19 +503,13 @@ function isTrustedOutputOrigin(origin: string, data: JsonRecord, state: ColabBri
     strVal(data["sessionId"]) === state.sessionId &&
     strVal(data["bridgeToken"]) === state.bridgeToken;
   if (!tokenMatch) return false;
-  if (origin === "null") return true;
-  try {
-    const u = new URL(origin);
-    return u.protocol === "https:" && u.hostname.endsWith(".googleusercontent.com");
-  } catch {
-    return false;
-  }
+  return isValidOutputOrigin(origin);
 }
 
 function postToOutputFrame(state: ColabBridgeState, payload: JsonRecord): boolean {
-  if (state.readySource && "postMessage" in state.readySource) {
+  if (state.readySource && "postMessage" in state.readySource && isValidOutputOrigin(state.readyOrigin)) {
     try {
-      (state.readySource as Window).postMessage(payload, state.readyOrigin || "*");
+      (state.readySource as Window).postMessage(payload, state.readyOrigin);
       return true;
     } catch {
       // Fallback to iframe scan
@@ -514,8 +517,10 @@ function postToOutputFrame(state: ColabBridgeState, payload: JsonRecord): boolea
   }
   for (const frame of Array.from(document.querySelectorAll("iframe"))) {
     try {
-      if (frame.contentWindow && /googleusercontent\.com/.test(frame.src || "")) {
-        frame.contentWindow.postMessage(payload, "*");
+      if (!frame.contentWindow || !frame.src) continue;
+      const frameUrl = new URL(frame.src);
+      if (frameUrl.protocol === "https:" && !frameUrl.port && frameUrl.hostname.endsWith(".googleusercontent.com")) {
+        frame.contentWindow.postMessage(payload, frameUrl.origin);
         return true;
       }
     } catch {
@@ -534,7 +539,10 @@ async function callKernelRpcOnce(
   if (!state.sessionId || !state.bridgeToken) {
     throw new ColabBridgeError("COLAB_NOT_READY", "Colab 原生回调通道尚未初始化。");
   }
-  const requestId = `rpc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const requestId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? `rpc_${crypto.randomUUID()}`
+      : `rpc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const rawReply = await new Promise<JsonRecord>((resolve, reject) => {
     const t0 = performance.now();
     const timer = window.setTimeout(() => {
@@ -630,7 +638,7 @@ async function handleBootstrap(state: ColabBridgeState, params: JsonRecord): Pro
     bridgeToken,
     readyInfo: null,
     readySource: null,
-    readyOrigin: "*",
+    readyOrigin: "",
     fatalError: ""
   });
 
@@ -709,6 +717,7 @@ function installMainColabBridge(): void {
   if (win.__nlmColabMainBridgeHooked) return;
   win.__nlmColabMainBridgeHooked = true;
   const state = getState();
+  let boundHostToken = "";
 
   window.addEventListener("message", (evt: MessageEvent<unknown>) => {
     const data = asRecord(evt.data);
@@ -721,7 +730,7 @@ function installMainColabBridge(): void {
       if (msgType === "ready" && strVal(data["sessionId"]) === state.sessionId) {
         state.readyInfo = data;
         state.readySource = evt.source;
-        state.readyOrigin = evt.origin && evt.origin !== "null" ? evt.origin : "*";
+        state.readyOrigin = evt.origin;
       } else if (msgType === "fatal" && strVal(data["sessionId"]) === state.sessionId) {
         const errText = strVal(data["error"]).trim();
         if (errText) state.fatalError = errText;
@@ -741,6 +750,13 @@ function installMainColabBridge(): void {
 
     // 2. Isolated content script -> MAIN world commands
     if (channel === HOST_CHANNEL && evt.source === window && evt.origin === COLAB_ORIGIN && data["direction"] === "to-main") {
+      const hostToken = strVal(data["hostToken"]);
+      if (hostToken.length < 16) return;
+      if (!boundHostToken) {
+        boundHostToken = hostToken;
+      } else if (hostToken !== boundHostToken) {
+        return;
+      }
       const requestId = strVal(data["requestId"]);
       const action = strVal(data["action"]);
       const params = asRecord(data["params"]);
@@ -751,6 +767,7 @@ function installMainColabBridge(): void {
           {
             channel: HOST_CHANNEL,
             direction: "to-isolated",
+            hostToken: boundHostToken,
             requestId,
             ok,
             result,

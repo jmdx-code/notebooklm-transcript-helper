@@ -35,7 +35,8 @@ export async function upsertSheetRecords(request: BackgroundSheetUpsertRequest):
     body: JSON.stringify({
       database_url: request.databaseUrl,
       records: request.records
-    })
+    }),
+    signal: AbortSignal.timeout(55_000)
   });
   const text = await response.text();
   try {

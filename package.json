@@ -2,7 +2,7 @@
   "name": "notebooklm-transcript-helper",
   "description": "NotebookLM 转录登记",
   "private": true,
-  "version": "0.16.0",
+  "version": "0.16.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,7 +12,7 @@
     "check": "npm run typecheck && npm run test && npm run build"
   },
   "devDependencies": {
-    "@crxjs/vite-plugin": "^2.2.1",
+    "@crxjs/vite-plugin": "^3.0.0",
     "@types/chrome": "^0.1.27",
     "@types/node": "^24.10.0",
     "@webextkits/storage-local": "^1.0.0",
@@ -20,6 +20,9 @@
     "rimraf": "^6.1.0",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
-    "vite": "^7.2.1"
+    "vite": "^7.3.8"
+  },
+  "overrides": {
+    "node-html-parser": "^9.0.23"
   }
 }

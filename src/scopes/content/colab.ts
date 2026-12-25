@@ -5,6 +5,7 @@ import { buildColabBootstrapSource } from "@/lib/colabBootstrap";
 const runtimeChannel = "nlm-transcript-background";
 const hostChannel = "nlm-colab-host-bridge";
 const colabOrigin = "https://colab.research.google.com";
+const hostBridgeToken = crypto.randomUUID();
 
 const params = new URLSearchParams(window.location.search);
 const sessionId = params.get("nlm_session") || "";
@@ -24,7 +25,7 @@ const pendingMainRequests = new Map<
 window.addEventListener("message", (evt: MessageEvent<unknown>) => {
   if (evt.source !== window || evt.origin !== colabOrigin) return;
   const data = evt.data as Record<string, unknown> | null;
-  if (!data || data.channel !== hostChannel || data.direction !== "to-isolated") return;
+  if (!data || data.channel !== hostChannel || data.direction !== "to-isolated" || data.hostToken !== hostBridgeToken) return;
   const requestId = String(data.requestId || "");
   const entry = pendingMainRequests.get(requestId);
   if (!entry) return;
@@ -39,7 +40,8 @@ window.addEventListener("message", (evt: MessageEvent<unknown>) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id) return;
   if (message?.channel === "nlm-colab-runtime-query") {
     sendResponse({
       sessionId,
@@ -83,7 +85,7 @@ if (active) {
 }
 
 function callMainBridge(action: string, bridgeParams: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-  const requestId = `host_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const requestId = `host_${crypto.randomUUID()}`;
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       pendingMainRequests.delete(requestId);
@@ -94,6 +96,7 @@ function callMainBridge(action: string, bridgeParams: Record<string, unknown>, t
       {
         channel: hostChannel,
         direction: "to-main",
+        hostToken: hostBridgeToken,
         requestId,
         action,
         params: bridgeParams

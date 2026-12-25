@@ -1,5 +1,6 @@
 const hostChannel = "nlm-gt-host-bridge";
 const translateOrigin = "https://translate.google.com";
+const hostBridgeToken = crypto.randomUUID();
 
 const pendingMainRequests = new Map<
   string,
@@ -9,7 +10,7 @@ const pendingMainRequests = new Map<
 window.addEventListener("message", (evt: MessageEvent<unknown>) => {
   if (evt.source !== window || evt.origin !== translateOrigin) return;
   const data = evt.data as Record<string, unknown> | null;
-  if (!data || data.channel !== hostChannel || data.direction !== "to-isolated") return;
+  if (!data || data.channel !== hostChannel || data.direction !== "to-isolated" || data.hostToken !== hostBridgeToken) return;
   const requestId = String(data.requestId || "");
   const entry = pendingMainRequests.get(requestId);
   if (!entry) return;
@@ -25,7 +26,7 @@ window.addEventListener("message", (evt: MessageEvent<unknown>) => {
 });
 
 function callMainTranslate(action: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-  const requestId = `gt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const requestId = `gt_${crypto.randomUUID()}`;
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       pendingMainRequests.delete(requestId);
@@ -36,6 +37,7 @@ function callMainTranslate(action: string, params: Record<string, unknown>, time
       {
         channel: hostChannel,
         direction: "to-main",
+        hostToken: hostBridgeToken,
         requestId,
         action,
         params
@@ -45,7 +47,8 @@ function callMainTranslate(action: string, params: Record<string, unknown>, time
   });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id) return;
   if (message?.channel !== "nlm-gt-rpc-tab") return;
   const action = String(message.action || "");
   const params = (message.params && typeof message.params === "object" ? message.params : {}) as Record<string, unknown>;

@@ -19,6 +19,15 @@ const DEFAULT_FRAME_WIDTHS = [210, 140];
 
 type Cell = { row: number; col: number };
 
+function isSafeHttpsUrl(value: string): boolean {
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
 export class RecordGrid {
   readonly selected = new Set<string>();
   private anchor: Cell = { row: 0, col: 0 };
@@ -224,7 +233,7 @@ export class RecordGrid {
         if (col === 5) {
           // 拼图预览列
           cell.classList.add("nr-preview-cell");
-          if (row?.frameUrl) {
+          if (row?.frameUrl && isSafeHttpsUrl(row.frameUrl)) {
             const img = document.createElement("img");
             img.className = "nr-thumb";
             img.src = row.frameUrl;
@@ -578,6 +587,10 @@ export class RecordGrid {
   }
 
   private previewImage(url: string, label: string) {
+    if (!isSafeHttpsUrl(url)) {
+      this.report("拼图链接协议无效，仅允许 HTTPS 链接。");
+      return;
+    }
     const dialog = document.createElement("dialog");
     dialog.className = "nr-preview nr-image-preview";
     const title = document.createElement("strong");

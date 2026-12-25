@@ -32,6 +32,7 @@ import { notebookOrigins } from "@/const";
   postReady();
 
   function postReady() {
+    if (!bridgeToken) return;
     for (const origin of notebookOrigins) {
       parent.postMessage({
         source: APP_ID,
@@ -45,7 +46,7 @@ import { notebookOrigins } from "@/const";
   function handleMessage(event) {
     if (event.source !== parent || !notebookOrigins.has(event.origin)) return;
     const message = event.data;
-    if (!message || message.source !== APP_ID || message.target !== "drive-loader" || message.token !== bridgeToken) return;
+    if (!bridgeToken || !message || message.source !== APP_ID || message.target !== "drive-loader" || message.token !== bridgeToken) return;
     if (message.type === "drive-download-cancel") { downloads.get(message.requestId)?.abort(); return; }
     if (message.type !== "drive-download-request") return;
     const controller = new AbortController(); downloads.set(message.requestId, controller);

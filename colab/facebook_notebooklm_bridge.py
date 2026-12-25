@@ -12,6 +12,7 @@ startup, browser-internal transport, and high stability.
 
 import base64
 import concurrent.futures
+import html
 import importlib.util
 import io
 import json
@@ -37,7 +38,8 @@ PROTOCOL = 1
 TRANSPORT = "native-callback"
 SESSION_ID = str(globals().get("NLM_SESSION_ID") or os.environ.get("NLM_SESSION_ID") or "").strip()
 TOKEN = str(globals().get("NLM_BRIDGE_TOKEN") or os.environ.get("NLM_BRIDGE_TOKEN") or "").strip() or secrets.token_urlsafe(48)
-ROOT = Path("/content/notebooklm_facebook_bridge") / (SESSION_ID or uuid.uuid4().hex)
+_SAFE_SESSION_DIR = SESSION_ID if re.fullmatch(r"[A-Za-z0-9_-]{1,100}", SESSION_ID) else uuid.uuid4().hex
+ROOT = Path("/content/notebooklm_facebook_bridge") / _SAFE_SESSION_DIR
 ROOT.mkdir(parents=True, exist_ok=True)
 MAX_TASKS = 30
 MAX_WORKERS = 4
@@ -119,6 +121,10 @@ def _clean(value, limit=500):
 def _safe_name(value, fallback):
     name = re.sub(r"[\x00-\x1f\x7f\\/:*?\"<>|]+", "_", str(value or "")).strip(" ._")
     return (name[:120].rstrip(" ._") or fallback)
+
+
+def _escape_ytdlp_tmpl(value):
+    return str(value or "").replace("%", "%%")
 
 
 def _authorized(token):
@@ -893,10 +899,18 @@ def extract_video_frames_local(video_path, max_frames=12, max_duration_sec=1800,
         shutil.rmtree(frames_dir, ignore_errors=True)
 
 
+class _GoogleOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_google_upload_url(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Redirect to untrusted host blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download_drive_file(drive_id, task_dir, post_id):
     dl_url = f"https://drive.usercontent.google.com/download?id={drive_id}&export=download&confirm=t"
     req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    opener = urllib.request.build_opener(_GoogleOnlyRedirectHandler())
+    with opener.open(req, timeout=120) as resp:
         ctype = str(resp.headers.get("Content-Type", "")).lower()
         if "text/html" in ctype:
             raise RuntimeError("DRIVE_AUTH_OR_CONFIRM: Google Drive 返回 HTML 页面，文件可能未公开")
@@ -954,7 +968,7 @@ def _download(task, task_dir, on_progress=None, extract_frames=False, max_frames
             else "bestaudio/best[height<=480]/best"
         )
         options = {
-            "outtmpl": str(task_dir / f"{post_id}.%(ext)s"),
+            "outtmpl": str(task_dir / f"{_escape_ytdlp_tmpl(post_id)}.%(ext)s"),
             "format": fmt,
             "noplaylist": True,
             "nopart": True,
@@ -1334,7 +1348,7 @@ def _run_extract_frames_only_job(job_id, task, max_frames=12):
                 "bv[width<=720]/bv[height<=720]/b[width<=720]/b[height<=720]/best"
             )
             options = {
-                "outtmpl": str(task_dir / f"{post_id}.%(ext)s"),
+                "outtmpl": str(task_dir / f"{_escape_ytdlp_tmpl(post_id)}.%(ext)s"),
                 "format": compact_fmt,
                 "noplaylist": True,
                 "nopart": True,
@@ -1535,7 +1549,7 @@ def _unassign_runtime():
             with urllib.request.urlopen(req, timeout=5):
                 pass
     except Exception as exc:
-        _unassign_error = f"{type(exc).__name__}: {exc}"
+        _unassign_error = _clean(f"{type(exc).__name__}: {exc}")
     try:
         from google.colab import runtime
         runtime.unassign()
@@ -1621,9 +1635,9 @@ def _emit_fatal(error_text):
             "sessionId": SESSION_ID,
             "bridgeToken": TOKEN,
             "error": err_str,
-        }, ensure_ascii=True, separators=(",", ":"))
+        }, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
         display(Javascript(
-            "try{var _t=(window.location.ancestorOrigins&&window.location.ancestorOrigins[0])||'https://colab.research.google.com';"
+            "try{var _t='https://colab.research.google.com';"
             f"window.parent&&window.parent.postMessage({msg},_t);"
             f"if(window.top&&window.top!==window.parent)window.top.postMessage({msg},_t);}}catch(e){{}}"
         ))
@@ -1649,26 +1663,29 @@ def main():
         "capabilities": list(CAPABILITIES),
     }
 
+    safe_session_html = html.escape(SESSION_ID, quote=True)
+    session_js = json.dumps(SESSION_ID, ensure_ascii=True).replace("<", "\\u003c")
+    token_js = json.dumps(TOKEN, ensure_ascii=True).replace("<", "\\u003c")
+    control_event_js = json.dumps(control_event, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
+
     bridge_html = f"""
 <div id="nlm-colab-rpc-status" style="font:12px monospace;padding:8px 10px;border:1px solid #4338ca;border-radius:6px;background:#eef2ff;color:#1e1b4b;">
-  NotebookLM Colab 原生回调通道已就绪 (session={SESSION_ID})
+  NotebookLM Colab 原生回调通道已就绪 (session={safe_session_html})
 </div>
 <script>
 (() => {{
-  const SESSION_ID = {json.dumps(SESSION_ID)};
-  const BRIDGE_TOKEN = {json.dumps(TOKEN)};
+  const SESSION_ID = {session_js};
+  const BRIDGE_TOKEN = {token_js};
   const CHANNEL = "nlm-colab-rpc";
-  const CONTROL_EVENT = {json.dumps(control_event, ensure_ascii=True, separators=(",", ":"))};
+  const COLAB_ORIGIN = "https://colab.research.google.com";
+  const CONTROL_EVENT = {control_event_js};
 
   function postToHost(msg) {{
-    const targetOrigin = (window.location.ancestorOrigins && window.location.ancestorOrigins[0]) || "https://colab.research.google.com";
     try {{
-      if (window.parent) window.parent.postMessage(msg, targetOrigin);
-    }} catch (e) {{
-      try {{ if (window.parent) window.parent.postMessage(msg, "*"); }} catch (_) {{}}
-    }}
+      if (window.parent) window.parent.postMessage(msg, COLAB_ORIGIN);
+    }} catch (_) {{}}
     try {{
-      if (window.top && window.top !== window.parent) window.top.postMessage(msg, targetOrigin);
+      if (window.top && window.top !== window.parent) window.top.postMessage(msg, COLAB_ORIGIN);
     }} catch (_) {{}}
   }}
 
@@ -1686,17 +1703,18 @@ def main():
   }}
 
   window.addEventListener("message", async (ev) => {{
+    if (ev.origin !== COLAB_ORIGIN) return;
     const d = ev.data;
     if (!d || d.channel !== CHANNEL || d.type !== "rpc") return;
     if (d.sessionId !== SESSION_ID || d.bridgeToken !== BRIDGE_TOKEN) return;
-    const replyTarget = (ev.origin && ev.origin !== "null") ? ev.origin : "*";
+    if (d.fnName !== "nlm_rpc") return;
     const t0 = performance.now();
     try {{
       const invokeFn = window.google && window.google.colab && window.google.colab.kernel && window.google.colab.kernel.invokeFunction;
       if (typeof invokeFn !== "function") {{
         throw new Error("COLAB_KERNEL_INVOKE_MISSING");
       }}
-      const res = await invokeFn(d.fnName, Array.isArray(d.args) ? d.args : [], {{}});
+      const res = await invokeFn("nlm_rpc", Array.isArray(d.args) ? d.args : [], {{}});
       const parsed = parseInvokeResponse(res);
       ev.source && ev.source.postMessage({{
         channel: CHANNEL,
@@ -1707,7 +1725,7 @@ def main():
         ok: true,
         result: parsed,
         iframeElapsedMs: Math.round((performance.now() - t0) * 100) / 100
-      }}, replyTarget);
+      }}, COLAB_ORIGIN);
     }} catch (err) {{
       ev.source && ev.source.postMessage({{
         channel: CHANNEL,
@@ -1718,7 +1736,7 @@ def main():
         ok: false,
         error: err && err.message ? err.message : String(err),
         iframeElapsedMs: Math.round((performance.now() - t0) * 100) / 100
-      }}, replyTarget);
+      }}, COLAB_ORIGIN);
     }}
   }});
 
